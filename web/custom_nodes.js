@@ -56,7 +56,7 @@ function showModelPicker(models, current, onPick) {
   const box = document.createElement("div");
   box.id = "cn-model-picker";
   Object.assign(box.style, {
-    position: "fixed", zIndex: 10000, width: "340px", maxHeight: "440px",
+    position: "fixed", zIndex: 100000, width: "340px", maxHeight: "440px",
     display: "flex", flexDirection: "column",
     background: "#1f2023", border: "1px solid #4a4d55", borderRadius: "8px",
     boxShadow: "0 8px 24px rgba(0,0,0,.6)", fontSize: "13px", color: "#ddd", overflow: "hidden",
@@ -163,9 +163,79 @@ function syncImageInputs(node, cfg) {
 
 
 
+function pinVideoPromptInputsTop(node) {
+  if (!node || !Array.isArray(node.inputs)) return;
+  const cls = node.constructor?.comfyClass || node.comfyClass || node.type;
+  if (cls !== "VideoPromptWriter") return;
+
+  const isWidget = (inp) => !!(inp && inp.widget);
+  const isAutogrow = (inp) => !!(inp && !inp.widget && (inp.name === "参考图" || String(inp.name || "").startsWith("参考图.")));
+  const fixedSlots = node.inputs.filter((i) => i && !isWidget(i) && !isAutogrow(i));
+  const autoSlots = node.inputs.filter((i) => isAutogrow(i));
+  const widgetSlots = node.inputs.filter((i) => isWidget(i));
+  const next = [...fixedSlots, ...autoSlots, ...widgetSlots];
+  if (next.length !== node.inputs.length) return;
+
+  let changed = false;
+  const slotMap = new Map();
+  node.inputs.forEach((inp, oldIdx) => {
+    const newIdx = next.indexOf(inp);
+    slotMap.set(oldIdx, newIdx);
+    if (newIdx !== oldIdx) changed = true;
+  });
+  if (!changed) return;
+
+  const g = node.graph || app.rootGraph || app.graph;
+  const links = g?.links;
+  const getLink = (id) => (links instanceof Map ? links.get(id) : links?.[id]);
+  // LGraph.configure 可能在节点 configure 后才填充 links；若连线对象尚未就绪，跳过并交给 afterConfigureGraph 统一重排。
+  for (const inp of node.inputs) {
+    if (inp?.link != null && !getLink(inp.link)) return;
+  }
+  for (const [oldIdx, newIdx] of slotMap.entries()) {
+    const inp = node.inputs[oldIdx];
+    if (inp?.link != null) {
+      const lk = getLink(inp.link);
+      if (lk) lk.target_slot = newIdx;
+    }
+  }
+  node.inputs.splice(0, node.inputs.length, ...next);
+  node.setDirtyCanvas?.(true, true);
+  app.graph?.setDirtyCanvas?.(true, true);
+}
+
+function pinAllVideoPromptNodes(graph) {
+  const seen = new Set();
+  const walk = (g) => {
+    if (!g || seen.has(g)) return;
+    seen.add(g);
+    for (const node of g.nodes ?? g._nodes ?? []) {
+      pinVideoPromptInputsTop(node);
+      if (node?.isSubgraphNode?.() || node?.subgraph) walk(node.subgraph);
+    }
+    if (g.subgraphs?.values) {
+      for (const sg of g.subgraphs.values()) walk(sg);
+    }
+  };
+  walk(graph);
+}
+
 // ─── 注册扩展 ────────────────────────────────────────────────────────────────────
 app.registerExtension({
   name: "CustomNodes.TranslatorModelPicker",
+
+  nodeCreated(node) {
+    pinVideoPromptInputsTop(node);
+    queueMicrotask(() => pinVideoPromptInputsTop(node));
+  },
+
+  loadedGraphNode(node) {
+    pinVideoPromptInputsTop(node);
+  },
+
+  afterConfigureGraph() {
+    pinAllVideoPromptNodes(app.rootGraph ?? app.graph);
+  },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (!TRANSLATOR_TYPES.includes(nodeData.name)) return;
@@ -260,6 +330,9 @@ app.registerExtension({
       if (type === 1 && DYNAMIC_IMG_TYPES[nodeData.name]) {  // 1 = 输入端
         const node = this, cfg = DYNAMIC_IMG_TYPES[nodeData.name];
         setTimeout(() => syncImageInputs(node, cfg), 0);
+      } else if (type === 1 && nodeData.name === "VideoPromptWriter") {
+        const self = this;
+        queueMicrotask(() => pinVideoPromptInputsTop(self));
       }
       return r;
     };

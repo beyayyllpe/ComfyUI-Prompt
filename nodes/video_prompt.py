@@ -1000,6 +1000,31 @@ class VideoPromptWriter(io.ComfyNode):
             category="自定义/高级提示词/视频提示词",
             description="大白话写想要什么，AI 扮演导演按目标模型的官方格式写提示词",
             inputs=[
+                # ── 素材（放在最前面，保证 Nodes 2.0 下包括 Autogrow 参考图在内的全部图像连线槽都在节点顶部） ──
+                io.Image.Input(
+                    "首帧图", optional=True,
+                    tooltip="视频的第一帧。接了它就是图生视频，AI 会先读懂画面再设计运动。\n⚠ 不能和「参考图」同时使用"),
+                io.Image.Input(
+                    "尾帧图", optional=True,
+                    tooltip="视频的最后一帧。和首帧一起接 = 首尾帧模式；只接它 = 尾帧模式。\n⚠ 不能和「参考图」同时使用"),
+                io.Image.Input(
+                    "上一段结尾", optional=True,
+                    tooltip="拍连续的下一段时，接上一段视频的最后一帧。\n"
+                            "这张图【只给写提示词的 AI 看】，不会发给视频模型，也不占参考图编号。\n"
+                            "AI 会从这个画面开始写本段的第一个镜头，开头 1.5 秒内不切镜头，"
+                            "保证和你插进潜空间开头的那几帧对得上。\n"
+                            "可以和参考图一起用；不能和首帧图一起用（首帧图本身就是开头）。"),
+                io.Autogrow.Input(
+                    "参考图", optional=True,
+                    template=io.Autogrow.TemplateNames(
+                        input=io.Image.Input(
+                            "参考图",
+                            tooltip="全参考模式的素材库。接了任意一张就进入参考素材生视频。\n"
+                                    "参考图不是画面，是\u300c这个人长什么样\u300d\u300c这个场景长什么样\u300d。\n"
+                                    "编号对应提示词里的 <Picture N>，官方上限 9 张。\n"
+                                    "⚠ 不能和首帧图／尾帧图同时使用"),
+                        names=["参考图" + str(i) for i in range(1, 10)], min=0)),
+
                 io.String.Input(
                     "你的想法", multiline=True, default="",
                     placeholder="用大白话写想要什么，例如：一个女人在地下室跳恰恰舞。\n写得越少 AI 发挥越多，写得越具体越贴近你的想法。"),
@@ -1075,30 +1100,6 @@ class VideoPromptWriter(io.ComfyNode):
                             "　　　节点仍会帮你做格式自检（镜头编号、官方字段、非官方写法），"
                             "结果写在中文说明里。"),
 
-                # ── 素材 ──
-                io.Image.Input(
-                    "首帧图", optional=True,
-                    tooltip="视频的第一帧。接了它就是图生视频，AI 会先读懂画面再设计运动。\n⚠ 不能和「参考图」同时使用"),
-                io.Image.Input(
-                    "尾帧图", optional=True,
-                    tooltip="视频的最后一帧。和首帧一起接 = 首尾帧模式；只接它 = 尾帧模式。\n⚠ 不能和「参考图」同时使用"),
-                io.Autogrow.Input(
-                    "参考图", optional=True,
-                    template=io.Autogrow.TemplateNames(
-                        input=io.Image.Input(
-                            "参考图",
-                            tooltip="全参考模式的素材库。接了任意一张就进入参考素材生视频。\n"
-                                    "参考图不是画面，是\u300c这个人长什么样\u300d\u300c这个场景长什么样\u300d。\n"
-                                    "编号对应提示词里的 <Picture N>，官方上限 9 张。\n"
-                                    "⚠ 不能和首帧图／尾帧图同时使用"),
-                        names=["参考图" + str(i) for i in range(1, 10)], min=0)),
-                io.Image.Input(
-                    "上一段结尾", optional=True,
-                    tooltip="拍连续的下一段时，接上一段视频的最后一帧。\n"
-                            "这张图【只给写提示词的 AI 看】，不会发给视频模型，也不占参考图编号。\n"
-                            "AI 会从这个画面开始写本段的第一个镜头，开头 1.5 秒内不切镜头，"
-                            "保证和你插进潜空间开头的那几帧对得上。\n"
-                            "可以和参考图一起用；不能和首帧图一起用（首帧图本身就是开头）。"),
                 io.String.Input(
                     "锁定设定", multiline=True, default="",
                     placeholder="拍连续故事时用。第一段跑完，把中文说明最后的「锁定设定」整段复制进来，"
@@ -1970,7 +1971,7 @@ class VideoPromptWriter(io.ComfyNode):
     @classmethod
     def fingerprint_inputs(cls, **kwargs):
         if kwargs.get("每次运行") == "随机":
-            return float("nan")
+            return __import__("time").time_ns()
         return json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
 
 

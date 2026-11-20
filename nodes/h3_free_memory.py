@@ -120,7 +120,7 @@ class H3FreeMemory:
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        return float("nan")  # 每次运行都执行
+        return __import__("time").time_ns()  # 每次运行都执行
 
     def run(self, **kwargs):
         import os as _os, time as _tm

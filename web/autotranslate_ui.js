@@ -209,10 +209,31 @@ function scheduleFlush() {
 }
 
 function installMenuObserver() {
+  const pendingCanvas = new Set();
+  let canvasTimer = null;
+  const scheduleCanvas = (node) => {
+    pendingCanvas.add(node);
+    if (canvasTimer) clearTimeout(canvasTimer);
+    canvasTimer = setTimeout(() => {
+      canvasTimer = null;
+      const batch = [...pendingCanvas];
+      pendingCanvas.clear();
+      for (const el of batch) {
+        if (el?.isConnected) handleAddedNode(state, el);
+      }
+      if (state.misses.size) scheduleFlush();
+    }, 180);
+  };
   const obs = new MutationObserver((muts) => {
     for (const m of muts) {
-      if (m.type === "characterData") handleAddedNode(state, m.target.parentElement);  // Vue 原地更新文字
-      else m.addedNodes.forEach((n) => handleAddedNode(state, n));
+      if (m.type === "characterData") {
+        handleAddedNode(state, m.target);
+      } else {
+        m.addedNodes.forEach((n) => {
+          if (n?.nodeType === 1 && n.closest?.("[data-node-id], .lg-node")) scheduleCanvas(n);
+          else handleAddedNode(state, n);
+        });
+      }
     }
     if (state.misses.size) scheduleFlush();
   });

@@ -221,13 +221,22 @@ const formattedWidgets = new WeakMap();
 function applyOptionLabels(state, node, cls) {
   const scoped = state.nodes[cls]?.options;
   const h3 = H3_PRESET_NODES.has(cls);
-  if (!h3 && !scoped) return false;
+  const hasGlobal = state.optionLabelCounts?.size > 0;
+  if (!h3 && !scoped && !hasGlobal) return false;
   let changed = false;
   for (const widget of node.widgets ?? []) {
     if (widget.type !== "combo" || !widget.options) continue;
     const presets = h3 && widget.name === "编码预设";
     const prefix = `[${JSON.stringify(widget.name)},`;
-    if (!presets && !Object.keys(scoped ?? {}).some((key) => key.startsWith(prefix))) continue;
+    const hasScoped = Object.keys(scoped ?? {}).some((key) => key.startsWith(prefix));
+    const vals = widget.options.values;
+    const hasGlobalMatch = !presets && !hasScoped && hasGlobal && Array.isArray(vals) && vals.length <= 200
+      && vals.some((v) => {
+        const raw = String(v ?? "");
+        const g = lookup(state.options, raw);
+        return g && g !== raw;
+      });
+    if (!presets && !hasScoped && !hasGlobalMatch) continue;
     if (formattedWidgets.get(widget) === widget.options.getOptionLabel && formattedWidgets.has(widget)) continue;
     const previous = widget.options.getOptionLabel;
     const format = function (value) {
@@ -594,8 +603,13 @@ export function translateMenuTree(state, root, doc) {
 }
 
 export function handleAddedNode(state, el) {
-  // Vue 更新文字常是 el.textContent = ...，新增的是文本节点而不是元素，要回到它的父元素处理
-  if (el && el.nodeType === 3) el = el.parentElement;
+  // Vue 更新文字常是 el.textContent = ...，只对已在菜单/选项容器内的文本节点快速翻译，不再扫子树，避免拖拽或监控刷新触发 querySelectorAll。
+  if (el && el.nodeType === 3) {
+    const p = el.parentElement;
+    if (!p || !(p.matches?.(MENU_SELECTOR) || p.closest?.(MENU_SELECTOR))) return;
+    translateMenuTree(state, p);
+    return;
+  }
   if (!el || el.nodeType !== 1) return;
   if (el.matches?.(MENU_SELECTOR) || el.closest?.(MENU_SELECTOR)) {
     translateMenuTree(state, el);

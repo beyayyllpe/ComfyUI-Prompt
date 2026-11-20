@@ -993,7 +993,7 @@ class AIPromptTranslator:
     @classmethod
     def IS_CHANGED(cls, **kwargs):
         if kwargs.get("每次运行") == "随机":
-            return float("nan")
+            return __import__("time").time_ns()
         return json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
 
 

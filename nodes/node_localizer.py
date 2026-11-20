@@ -244,7 +244,7 @@ class NodeLocalizerAI:
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        return float("nan")  # 每次点运行都重新执行
+        return __import__("time").time_ns()  # 每次点运行都重新执行
 
     def run(self, 服务商, 模型, 范围, 翻译节点名称和说明, 翻译端口和参数名, 翻译悬停提示, 翻译下拉选项,
             翻译添加节点菜单分类, 品牌名也汉化, 翻译右键菜单文字, 覆盖已有译文, 只预览不翻译,

@@ -13,7 +13,8 @@ const DATA_WIDGET = "时间线数据";
 const MODE_WIDGET = "生成模式";
 const COMMON_INPUT = "公共提示词"; // 旧输入口：已取消，只保留名字以便识别旧工作流
 const GLOBAL_INPUT = "全局提示词"; // 视频编辑：接线时替换全局提示词
-const LOCAL_INPUT = "局部提示词"; // 视频编辑：接线时替换局部提示词（「---」分段）
+const SEG_PROMPT_MAX = 20; // 每段一个「第 N 段提示词」输入口，最多 20 段
+const segInputName = (i) => `第${i}段提示词`;
 /** 这个输入口有没有接线 */
 function inputLinked(node, name) {
     const inp = node?.inputs?.find((i) => i.name === name);
@@ -89,7 +90,7 @@ export function emptyMedia() {
     return { images: [], videos: [], audios: [] };
 }
 export function newSegment() {
-    return { prompt: "", use_common: true, join: null, first: null, last: null, guides: [], ...emptyMedia() };
+    return { prompt: "", join: null, first: null, last: null, guides: [], ...emptyMedia() };
 }
 export const VE_HEADS = [5, 22, 39, 56];
 /** 重叠帧数吸附到最近的合法值（平局取大），和后端 h3t_ve_settings 一致 */
@@ -134,7 +135,6 @@ export function normalizeState(data) {
     st.segments = segs.map((s) => {
         const seg = newSegment();
         seg.prompt = String(s?.prompt || "");
-        seg.use_common = s?.use_common !== false;
         seg.join = null; // 逐段衔接已取消：衔接方式统一在「前缀复制」节点上选
         seg.first = cleanItems(s?.first ? [s.first] : [])[0] || null;
         seg.last = cleanItems(s?.last ? [s.last] : [])[0] || null;
@@ -172,7 +172,7 @@ export function normalizeState(data) {
         task: typeof pr.task === "string" ? pr.task : "",
     };
     // 视频编辑的图片轨 / 提示词：本编辑器不用，但原样带着，切换生成模式时不丢
-    for (const k of ["vtracks", "pmode", "gprompt", "lprompts", "gtracks", "gpoints"]) if (data[k] !== undefined) st[k] = data[k];
+    for (const k of ["vtracks", "gtracks", "gpoints"]) if (data[k] !== undefined) st[k] = data[k];
     return st;
 }
 
@@ -301,16 +301,18 @@ export function resolveSegment(state, index, mode = MODE_REF, commonLinked = fal
     }
     if (seg.guides.length > GUIDE_MAX) errors.push(`引导图片 ${seg.guides.length} 张，超过上限 ${GUIDE_MAX} 张`);
     const segPrompt = resolvePrompt(seg.prompt.trim(), commonCounts, segCounts, errors);
-    let commonPrompt = "";
-    if (seg.use_common && !commonLinked) commonPrompt = resolvePrompt(state.common.prompt.trim(), commonCounts, segCounts, errors);
-    const prompt = commonPrompt && segPrompt ? `${commonPrompt}\n\n${segPrompt}` : commonPrompt || segPrompt;
-    if (!prompt.trim() && !(commonLinked && seg.use_common) && mode !== MODE_VE) errors.push("提示词是空的（全局提示词也没有）");
+    // 规则：本段有提示词就只用本段；本段为空才用全局提示词；两个都空就正常生成（不报错）
+    let prompt = segPrompt;
+    if (!segPrompt.trim() && !commonLinked) prompt = resolvePrompt(state.common.prompt.trim(), commonCounts, segCounts, errors);
     return { prompt, errors: [...new Set(errors)], files, commonCounts, segCounts };
 }
 
 /* ----------------------------------------------------------------- 样式 */
 const CSS = `
-.h3ms{box-sizing:border-box;height:100%;overflow:auto;padding:6px;font:13px/1.45 sans-serif;color:#ddd;background:#1b1b1b;border-radius:6px}
+.lg-node-widget:has(.h3wrap){flex:1 1 0px;min-height:0;overflow:hidden}
+.lg-node-widget:has(.h3wrap)>div,.lg-node-widget:has(.h3wrap)>div>div{height:100%;min-height:0;align-self:stretch}
+.h3wrap{height:100%;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.h3ms{box-sizing:border-box;flex:1 1 0px;min-height:0;height:100%;overflow:auto;padding:6px;font:13px/1.45 sans-serif;color:#ddd;background:#1b1b1b;border-radius:6px}
 .h3ms *{box-sizing:border-box}
 .h3ms button{background:#3a3a3a;color:#ddd;border:1px solid #555;border-radius:4px;padding:3px 9px;cursor:pointer;font-size:12px}
 .h3ms button:hover{background:#4a4a4a}
@@ -596,6 +598,7 @@ export async function uploadFile(file) {
 
 /* ----------------------------------------------------------------- 输出口按需增减 */
 function syncOutputs(node, state, mode) {
+    if (node) syncPromptInputs(node, state.segments.length);
     if (!node || !Array.isArray(node.outputs) || !node.addOutput || !node.removeOutput) return;
     // 载入工作流时节点先按默认空数据创建、之后才读入存档；此时裁掉输出口会让存档里接在后面的连线恢复不了。等 onConfigure 读完数据再整理。
     if (app.configuringGraph && !node.__h3Configured) return;
@@ -624,6 +627,23 @@ function syncOutputs(node, state, mode) {
     if (touched) app.graph?.setDirtyCanvas?.(true, true);
 }
 
+
+/** 按段数显示「第 N 段提示词」输入口（最多 20 个）；已连线的口不删，免得丢连线。 */
+function syncPromptInputs(node, n) {
+    if (!node || !Array.isArray(node.inputs) || !node.addInput || !node.removeInput) return;
+    if (app.configuringGraph && !node.__h3Configured) return;
+    const want = Math.min(Math.max(1, n), SEG_PROMPT_MAX);
+    let touched = false;
+    for (let i = node.inputs.length - 1; i >= 0; i--) {
+        if (node.inputs[i]?.name === "局部提示词") { node.removeInput(i); touched = true; continue; }
+        const m = /^第(\d+)段提示词$/.exec(node.inputs[i]?.name || "");
+        if (m && Number(m[1]) > want && node.inputs[i].link == null) { node.removeInput(i); touched = true; }
+    }
+    for (let i = 1; i <= want; i++) {
+        if (!node.inputs.some((x) => x && x.name === segInputName(i))) { node.addInput(segInputName(i), "STRING"); touched = true; }
+    }
+    if (touched) app.graph?.setDirtyCanvas?.(true, true);
+}
 
 /* ----------------------------------------------------------------- 视频编辑：遮罩生成（排队运行「H3 视频遮罩生成」节点） */
 let samModelsCache = null;
@@ -1340,12 +1360,6 @@ function buildEditor(node, dataWidget, modeWidget) {
             active = j;
             changed(true);
         };
-        const useCommon = el("input", { type: "checkbox" });
-        useCommon.checked = seg.use_common;
-        useCommon.addEventListener("change", () => {
-            seg.use_common = useCommon.checked;
-            changed(false);
-        });
         root.appendChild(
             el("div", { class: "bar" }, [
                 isVE() ? null : el("button", { text: "◀ 前移", onclick: () => move(-1) }),
@@ -1353,6 +1367,7 @@ function buildEditor(node, dataWidget, modeWidget) {
                 isVE() ? null : el("button", {
                     text: "复制本段",
                     onclick: () => {
+                        if (state.segments.length >= SEG_PROMPT_MAX) return alert(`最多 ${SEG_PROMPT_MAX} 段。`);
                         state.segments.splice(i + 1, 0, JSON.parse(JSON.stringify(seg)));
                         active = i + 1;
                         changed(true);
@@ -1377,10 +1392,13 @@ function buildEditor(node, dataWidget, modeWidget) {
                         },
                     }),
                 el("span", { class: "sp" }),
-                el("label", {}, [useCommon, "使用全局提示词"]),
             ]),
         );
         root.appendChild((segTA = promptBox(() => seg.prompt, (v) => (seg.prompt = v), `第 ${i + 1} 段提示词：只写这一段的动作、场景`)));
+        if (inputLinked(node, segInputName(i + 1))) {
+            segTA.disabled = true;
+            root.appendChild(el("div", { class: "hint", text: `第 ${i + 1} 段提示词已由连线「${segInputName(i + 1)}」提供，这里写的内容不使用。` }));
+        }
 
         if (isFL) {
             root.appendChild(el("div", { class: "sec", text: "首帧 / 尾帧（可以只填一个；输出口「首帧」「尾帧」，接官方图生视频）" }));
@@ -1389,8 +1407,14 @@ function buildEditor(node, dataWidget, modeWidget) {
         } else {
             const commonCount = c.images.length + c.videos.length + c.audios.length;
             if (commonCount) {
-                root.appendChild(el("div", { class: "sec", text: "全局素材（点 @ 引用；要增删请到上面的全局区域）" }));
-                root.appendChild(mediaSection(c, "c", false));
+                // 全局素材不在每段里重复列出（跑图时每段照样都会读）；这里只提示编号
+                const gRow = el("div", { class: "refs" }, [el("span", { text: "插入全局素材引用（指公共区域，显示为 [[c:…]]）：" })]);
+                for (const k of KIND_ORDER) {
+                    c[KINDS[k].key].forEach((item, j) => {
+                        gRow.appendChild(el("button", { text: `全局${KINDS[k].short}${j + 1}`, title: splitPath(item.file).filename, onclick: () => insertToken(`[[c:${k}:${j + 1}]]`) }));
+                    });
+                }
+                root.appendChild(gRow);
             }
             root.appendChild(el("div", { class: "sec", text: "本段额外素材（只给这一段用，编号接在公共素材后面）" }));
             root.appendChild(mediaSection(seg, "s", true));
@@ -1541,12 +1565,12 @@ function buildVideoEditEditor(node, dataWidget, D) {
     }
     const COLORS = ["#3d6b4f", "#4a5f8a", "#8a5a3d", "#6a4a8a", "#3d7a80", "#8a3d5a", "#6a7a3d", "#5a5a5a"];
 
-    const mkSeg = () => ({ prompt: "", use_common: false, join: null, first: null, last: null, guides: [], images: [], videos: [], audios: [] });
+    const mkSeg = () => ({ prompt: "", join: null, first: null, last: null, guides: [], images: [], videos: [], audios: [] });
     const blank = () => ({
         version: 1, common: { prompt: "", images: [], videos: [], audios: [] }, segments: [mkSeg()],
         video: { file: "", start: 0, end: 0, duration: 0 }, cuts: [],
         ve: { head: 22, join: "硬切" },
-        vtracks: [[]], pmode: "global", gprompt: "", lprompts: [""], gpoints: [],
+        vtracks: [[]], gpoints: [],
         progress: { done: 0, fps: [], task: "" }, ui: {},
     });
     let st = blank();
@@ -1614,12 +1638,14 @@ function buildVideoEditEditor(node, dataWidget, D) {
         s.video = { file: String(v.file || "").replace(/\\/g, "/").trim(), start: 0, end: 0, duration: Math.max(0, Number(v.duration) || 0) };
         s.cuts = (Array.isArray(data.cuts) ? data.cuts : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
         const n = s.cuts.length + 1;
-        s.pmode = data.pmode === "local" ? "local" : "global";
-        s.gprompt = String(data.gprompt ?? "");
-        s.lprompts = Array.from({ length: n }, (_, i) => String(data.lprompts?.[i] ?? ""));
+        // 旧存档（有 lprompts）：全局在 gprompt，局部只在「局部」模式下生效；新版：全局在 common.prompt，每段在 segments[i].prompt
+        const legacy = Array.isArray(data.lprompts);
+        s.common.prompt = String(legacy ? (data.gprompt ?? "") : (data.common?.prompt ?? data.gprompt ?? ""));
         s.segments = Array.from({ length: n }, (_, i) => {
             const g = mkSeg();
             g.join = "硬切"; // 视频编辑固定硬切
+            if (legacy) g.prompt = data.pmode === "local" ? String(data.lprompts?.[i] ?? "") : "";
+            else g.prompt = String(data.segments?.[i]?.prompt ?? "");
             return g;
         });
         const tracks = [];
@@ -1667,16 +1693,11 @@ function buildVideoEditEditor(node, dataWidget, D) {
     /** 把图片轨 / 提示词换算成后端认识的 segments */
     const derive = () => {
         const n = st.segments.length;
-        while (st.lprompts.length < n) st.lprompts.push("");
-        st.lprompts.length = n;
         for (let i = 0; i < n; i++) {
             const seg = st.segments[i];
             seg.images = [];
             for (const tr of st.vtracks) for (const c of tr) if (c.a <= i && i <= c.b) seg.images.push({ file: c.file });
-            seg.use_common = false;
             seg.join = "硬切";
-            const loc = String(st.lprompts[i] || "");
-            seg.prompt = st.pmode === "local" && loc.trim() ? loc : st.gprompt;
         }
     };
 
@@ -1708,6 +1729,7 @@ function buildVideoEditEditor(node, dataWidget, D) {
         return veOutNames(maxImg);
     };
     const syncOutputs = () => {
+        syncPromptInputs(node, st.segments.length);
         if (!Array.isArray(node.outputs) || !node.addOutput || !node.removeOutput) return;
         if (app.configuringGraph && !node.__h3Configured) return;  // 同上：载入工作流期间先不动输出口
         const names = outNames();
@@ -1856,14 +1878,13 @@ function buildVideoEditEditor(node, dataWidget, D) {
 
     /* ---------------------------------------------------------------- 撤销 / 重做（分割、图片轨、引导点） */
     const snapNow = () => JSON.stringify({
-        cuts: st.cuts, n: st.segments.length, lp: st.lprompts, vt: st.vtracks,
+        cuts: st.cuts, n: st.segments.length, sp: st.segments.map((x) => x.prompt), vt: st.vtracks,
         gp: st.gpoints.map((g) => ({ file: g.file, f: g.f })),
     });
     const applySnap = (text) => {
         const o = JSON.parse(text);
         st.cuts = o.cuts;
-        st.segments = Array.from({ length: o.n }, () => { const g = mkSeg(); g.join = "硬切"; return g; });
-        st.lprompts = o.lp;
+        st.segments = Array.from({ length: o.n }, (_, i) => { const g = mkSeg(); g.join = "硬切"; g.prompt = o.sp?.[i] || ""; return g; });
         st.vtracks = o.vt;
         st.gpoints = o.gp;
         gsel = null;
@@ -1902,8 +1923,10 @@ function buildVideoEditEditor(node, dataWidget, D) {
         if (bd.some((x) => Math.abs(x - t) < 0.1)) return alert("这里已经有分割了。");
         const k = segAt(t, bd);
         st.cuts.splice(k, 0, t);
-        st.segments.splice(k + 1, 0, mkSeg());
-        st.lprompts.splice(k + 1, 0, st.lprompts[k] || "");
+        if (st.segments.length >= SEG_PROMPT_MAX) return alert(`最多 ${SEG_PROMPT_MAX} 段。`);
+        const nw = mkSeg();
+        nw.prompt = st.segments[k]?.prompt || "";
+        st.segments.splice(k + 1, 0, nw);
         mapClips((a, b) => [a > k ? a + 1 : a, b >= k ? b + 1 : b]);
         active = k + 1;
         commit();
@@ -1913,9 +1936,8 @@ function buildVideoEditEditor(node, dataWidget, D) {
         if (n < 2) return;
         const b = active === 0 ? 0 : active - 1; // 第 1 段并入下一段，其余并入上一段
         st.cuts.splice(b, 1);
+        if (!String(st.segments[b].prompt || "").trim()) st.segments[b].prompt = st.segments[b + 1].prompt || "";
         st.segments.splice(b + 1, 1);
-        st.lprompts[b] = String(st.lprompts[b] || "").trim() ? st.lprompts[b] : (st.lprompts[b + 1] || "");
-        st.lprompts.splice(b + 1, 1);
         mapClips((a, c) => [a <= b ? a : a - 1, c <= b ? c : c - 1]);
         active = b;
         commit();
@@ -1923,7 +1945,6 @@ function buildVideoEditEditor(node, dataWidget, D) {
     const clearSplits = () => {
         st.cuts = [];
         st.segments = [st.segments[0] || mkSeg()];
-        st.lprompts = [st.lprompts[0] || ""];
         mapClips(() => [0, 0]);
         active = 0;
         commit();
@@ -1931,16 +1952,16 @@ function buildVideoEditEditor(node, dataWidget, D) {
     const equalSplit = (nRaw) => {
         const T = totalT();
         if (!T) return alert("先上传视频。");
-        const N = Math.max(1, Math.min(40, parseInt(nRaw, 10) || 1));
+        const N = Math.max(1, Math.min(SEG_PROMPT_MAX, parseInt(nRaw, 10) || 1));
         const oldN = st.segments.length;
+        const oldSegs = st.segments;
         st.cuts = Array.from({ length: N - 1 }, (_, k) => (T * (k + 1)) / N);
         st.segments = Array.from({ length: N }, (_, i) => {
             const g = mkSeg();
             g.join = "硬切";
+            g.prompt = oldSegs[i]?.prompt || "";
             return g;
         });
-        while (st.lprompts.length < N) st.lprompts.push("");
-        st.lprompts.length = N;
         mapClips((a, b) => [Math.min(a, N - 1), b === oldN - 1 ? N - 1 : Math.min(b, N - 1)]);
         active = Math.min(active, N - 1);
         commit();
@@ -2077,7 +2098,6 @@ function buildVideoEditEditor(node, dataWidget, D) {
                 st.video = { file: rel, start: 0, end: 0, duration: 0 };
                 st.cuts = [];
                 st.segments = [st.segments[0] || mkSeg()];
-                st.lprompts = [st.lprompts[0] || ""];
                 mapClips(() => [0, 0]);
                 active = 0;
                 videoFile = "";
@@ -2655,10 +2675,11 @@ function buildVideoEditEditor(node, dataWidget, D) {
         const refRow = (i) => {
             const row = el("div", { class: "refs" }, [el("span", { text: `第 ${i + 1} 段的参考图（点一下在提示词光标处插入标签）：` })]);
             row.appendChild(el("button", { text: "源视频 <Video 1>", title: "在光标处插入 <Video 1>（源视频片段）", onclick: () => insertTag("<Video 1>") }));
-            if (!refs(i).length) row.appendChild(el("span", { text: "（无）" }));
-            refs(i).forEach((it, j) => {
-                const rc = el("div", { class: "rc", title: `${splitPath(it.file).filename}\n点击：插入 <Picture ${j + 1}>` , style: "cursor:pointer", onclick: () => insertTag(`<Picture ${j + 1}>`) }, [
-                    el("img", { src: viewUrl(it.file), alt: "" }), el("b", { text: `图${j + 1}` }),
+            const cI = st.common.images || [], sI = st.segments[i]?.images || [];
+            if (!cI.length && !sI.length) row.appendChild(el("span", { text: "（无）" }));
+            [...cI.map((it, j) => ({ it, tok: `[[c:img:${j + 1}]]`, lab: `全局图${j + 1}` })), ...sI.map((it, j) => ({ it, tok: `[[s:img:${j + 1}]]`, lab: `本段图${j + 1}` }))].forEach(({ it, tok, lab }) => {
+                const rc = el("div", { class: "rc", title: `${splitPath(it.file).filename}\n点击：插入 ${tok}`, style: "cursor:pointer", onclick: () => insertTag(tok) }, [
+                    el("img", { src: viewUrl(it.file), alt: "" }), el("b", { text: lab }),
                     el("i", { text: "🔍", title: "查看大图", style: "position:absolute;right:0;bottom:0;font-size:11px;font-style:normal;background:#000a;padding:0 2px;cursor:zoom-in",
                         onclick: (ev) => { ev.stopPropagation(); openViewer("img", viewUrl(it.file), splitPath(it.file).filename); } }),
                 ]);
@@ -2674,45 +2695,26 @@ function buildVideoEditEditor(node, dataWidget, D) {
             el("span", { class: "hint", text: e ? `${fmtT(e.story_start / VE_FPS)} – ${fmtT(e.story_end / VE_FPS)}　长度输出 ${e.sampled} 帧（${(e.sampled / VE_FPS).toFixed(2)} 秒）` : "" }),
         ]);
 
-        // 提示词
-        const modeBtn = (v, text) => el("button", { class: st.pmode === v ? "on" : "", text, onclick: () => { st.pmode = v; save(); renderPanel(); } });
+        // 提示词：全局（段落留空时用）+ 本段（有内容就只用本段）
         const box = el("div", { class: "pbox" });
-        box.appendChild(el("div", { class: "bar" }, [
-            el("span", { class: "pmode" }, [modeBtn("global", "全局提示词"), modeBtn("local", "局部提示词")]),
-            el("span", { class: "hint", text: st.pmode === "global" ? "同一条提示词用于所有片段" : "每段单独写；某一段留空就用全局提示词" }),
-        ]));
-        const ta = el("textarea", { placeholder: "" });
-        if (st.pmode === "global") {
-            ta.placeholder = "写下要对所有片段生效的提示词，例如：把 <Video 1> 里的人换成 <Picture 1> 里的人。点下面的缩略图可以直接插入标签。";
-            ta.value = st.gprompt;
-            curTa = ta;
-            const gLinked = inputLinked(node, GLOBAL_INPUT);
-            ta.addEventListener("input", () => { st.gprompt = ta.value; save(); });
-            ta.disabled = gLinked;
-            box.appendChild(ta);
-            if (gLinked) box.appendChild(el("div", { class: "hint", text: "已由连线「全局提示词」提供，这里写的内容不使用。" }));
-            box.appendChild(refRow(active));
-        } else {
-            const tabs = el("div", { class: "tabs" });
-            for (let i = 0; i < n; i++) {
-                tabs.appendChild(el("button", {
-                    class: "tab" + (i === active ? " on" : ""),
-                    text: `第${i + 1}段${String(st.lprompts[i] || "").trim() ? "" : "（全局）"}`,
-                    onclick: () => { active = i; renderTimeline(); renderPanel(); },
-                }));
-            }
-            box.appendChild(tabs);
-            ta.placeholder = `第 ${active + 1} 段的提示词；留空则使用全局提示词`;
-            ta.value = st.lprompts[active] || "";
-            curTa = ta;
-            const lLinked = inputLinked(node, LOCAL_INPUT);
-            ta.addEventListener("input", () => { st.lprompts[active] = ta.value; lastSnap = snapNow(); save(); });
-            ta.disabled = lLinked;
-            box.appendChild(ta);
-            if (lLinked) box.appendChild(el("div", { class: "hint", text: "已由连线「局部提示词」提供（用一行「---」分段），这里写的内容不使用。" }));
-            box.appendChild(refRow(active));
-            if (!String(st.lprompts[active] || "").trim()) box.appendChild(el("div", { class: "hint", text: `这一段留空，实际使用全局提示词：${st.gprompt || "（全局提示词也是空的）"}` }));
-        }
+        const gta = el("textarea", { placeholder: "全局提示词：对所有段生效的人物、画风等；某段留空时用它" });
+        gta.value = st.common.prompt || "";
+        const gLinked = inputLinked(node, GLOBAL_INPUT);
+        gta.disabled = gLinked;
+        gta.addEventListener("input", () => { st.common.prompt = gta.value; save(); });
+        box.appendChild(el("div", { class: "hint", text: gLinked ? "全局提示词已由连线提供，这里写的内容不使用。" : "全局提示词：段落留空时使用它；段落有内容时只用段落。" }));
+        box.appendChild(gta);
+        box.appendChild(el("div", { class: "bar" }, [el("b", { text: `第 ${active + 1} 段提示词` })]));
+        const ta = el("textarea", { placeholder: `第 ${active + 1} 段的提示词；留空则使用全局提示词` });
+        ta.value = st.segments[active]?.prompt || "";
+        curTa = ta;
+        const sLinked = inputLinked(node, segInputName(active + 1));
+        ta.disabled = sLinked;
+        ta.addEventListener("input", () => { st.segments[active].prompt = ta.value; lastSnap = snapNow(); save(); });
+        box.appendChild(ta);
+        if (sLinked) box.appendChild(el("div", { class: "hint", text: `第 ${active + 1} 段提示词已由连线提供，这里写的内容不使用。` }));
+        box.appendChild(refRow(active));
+        if (!String(st.segments[active]?.prompt || "").trim()) box.appendChild(el("div", { class: "hint", text: `这一段留空，实际使用全局提示词：${st.common.prompt || "（全局提示词也是空的）"}` }));
         panelBox.append(head, box);
         renderGuideBox();
     }
@@ -2998,7 +3000,6 @@ function setup(node) {
         vid.root.style.display = ve ? "" : "none";
         showWidget(getW(node, EDGE_WIDGET), ve || modeWidget?.value !== MODE_FL);  // 首尾帧模式不起作用，隐藏
         showWidget(getW(node, GLOBAL_INPUT), true);
-        showWidget(getW(node, LOCAL_INPUT), true);
         showWidget(getW(node, JOIN_WIDGET), false);  // 段间衔接已取消（衔接方式在前缀复制节点上选）；控件只为兼容旧工作流而保留
         showWidget(getW(node, FPS_WIDGET), !ve && modeWidget?.value !== MODE_FL);  // 只对「参考生视频」模式的参考视频起作用；视频编辑固定 24 帧、首尾帧没有参考视频
         showWidget(getW(node, HEAD_WIDGET), false);  // 重叠帧数已不在本节点设置（读前缀复制节点）；控件只为兼容旧工作流而保留
@@ -3059,6 +3060,60 @@ let forcedTask = "";   // 回退到界面逐段提交时，每一段都带上的
 let captureJob = null; // 抓取模式：让官方 queuePrompt 照常序列化整张图，但不真的提交，只把要提交的内容截下来
 let submitJob = null; // 正在提交的任务，用来记下每一段的 prompt_id
 let partialCall = 0;  // 「执行到选定的输出节点」进行中：不接管，交给官方只跑选中的部分
+function getComfyStores() {
+    try {
+        const pinia = document.querySelector("#vue-app")?.__vue_app__?.config?.globalProperties?.$pinia;
+        const map = pinia?._s;
+        if (!map || typeof map.get !== "function") return {};
+        return {
+            execStore: map.get("execution") || null,
+            outStore: map.get("nodeOutput") || null,
+            wfStore: map.get("workflow") || null,
+        };
+    } catch (_) {
+        return {};
+    }
+}
+
+function clearVirtualRunJobs() {
+    try {
+        getComfyStores().execStore?.forgetFinishedJobs?.(["h3-capture", "h3-runall"]);
+    } catch (_) {}
+}
+
+function computeVisibleNodeSize(node) {
+    if (!node || typeof node.computeSize !== "function") return null;
+    if (node.showAdvanced) return node.computeSize();
+    const patched = [];
+    try {
+        for (const w of node.widgets || []) {
+            if (!w || !w.options?.advanced || w.hidden) continue;
+            patched.push([w, Object.prototype.hasOwnProperty.call(w, "computeSize") ? w.computeSize : undefined]);
+            w.computeSize = () => [0, -4];
+        }
+        return node.computeSize();
+    } finally {
+        for (const [w, prev] of patched) {
+            if (prev === undefined) delete w.computeSize;
+            else w.computeSize = prev;
+        }
+    }
+}
+
+function hasNodePreview(node) {
+    if (!node) return false;
+    try {
+        const { outStore } = getComfyStores();
+        const out = outStore?.getNodeOutputs?.(node);
+        if (out && ((Array.isArray(out.images) && out.images.length) || (Array.isArray(out.audio) && out.audio.length))) return true;
+        if (Array.isArray(node.imgs) && node.imgs.length) return true;
+        const el = document.querySelector(`[data-node-id="${node.id}"] .video-preview, [data-node-id="${node.id}"] [data-testid="node-media-preview"]`);
+        return !!el;
+    } catch (_) {
+        return false;
+    }
+}
+
 function installApiForce() {
     if (!api || typeof api.queuePrompt !== "function" || api.__h3msForce) return;
     const origQ = api.queuePrompt.bind(api);
@@ -3091,6 +3146,7 @@ function installApiForce() {
                     if (targets.length) {
                         console.log("[H3 多段输入] 点运行时由最底层接管，开始跑全部段。");
                         doRunAll(targets, async () => data, null, null);
+                        queueMicrotask(clearVirtualRunJobs);
                         return Promise.resolve({ prompt_id: "h3-runall", number: 0, node_errors: {} });
                     }
                 }
@@ -3188,7 +3244,7 @@ function healWidgets(node, oldFile) {
     else if (jn && oldFile) jn.value = "硬切";
 }
 
-const liveNodes = (type) => (app.graph?._nodes || []).filter((n) => n.type === type && n.mode !== 2 && n.mode !== 4);
+const liveNodes = (type) => ((app.rootGraph ?? app.graph)?._nodes || []).filter((n) => n.type === type && n.mode !== 2 && n.mode !== 4);
 const getW = (node, name) => node?.widgets?.find((w) => w.name === name);
 function setW(node, name, value) {
     const w = getW(node, name);
@@ -3265,6 +3321,8 @@ async function dropPending(ids) {
 // 盯着这个任务的各段：每段成功就记进度；任何一段出错/被停止，弹出明确提示（用后端提交时，后面没跑的段由后端删除）。
 function watchJob(job, ed) {
     const finish = () => {
+        api.removeEventListener("execution_start", onStart);
+        api.removeEventListener("executed", onExec);
         api.removeEventListener("execution_success", onOk);
         api.removeEventListener("execution_error", onErr);
         api.removeEventListener("execution_interrupted", onInt);
@@ -3273,6 +3331,39 @@ function watchJob(job, ed) {
     const mine = (ev) => {
         const id = evPid(ev);
         return id == null ? job.ids.length > job.done : job.ids.includes(id);
+    };
+    const onStart = (ev) => {
+        if (job.over || !mine(ev)) return;
+        const id = evPid(ev);
+        if (!id) return;
+        try {
+            const { execStore } = getComfyStores();
+            if (execStore) {
+                if (job.workflow && !execStore.queuedJobs?.[id]?.workflow) execStore.registerJobOwner?.(id, job.workflow);
+                if (execStore.activeJobId !== id) execStore.focusJob?.(id);
+            }
+        } catch (_) {}
+    };
+    const onExec = (ev) => {
+        if (job.over || !mine(ev)) return;
+        const d = ev?.detail;
+        if (!d?.output) return;
+        const id = evPid(ev);
+        const execId = String(d.display_node || d.node || "");
+        if (!execId) return;
+        try {
+            const { execStore, outStore, wfStore } = getComfyStores();
+            const owned = id ? execStore?.rememberStampAndCheckOutputOwner?.(id, d.workflow_id) : false;
+            if (!owned && outStore) {
+                const wf = wfStore?.activeWorkflow;
+                if (!job.workflow || !wf || wf === job.workflow || (job.workflowId && (wf.activeState?.id ?? wf.initialState?.id) === job.workflowId)) {
+                    outStore.setNodeOutputsByExecutionId?.(execId, d.output, { merge: d.merge });
+                    const g = job.workflow?.graph ?? app.rootGraph ?? app.graph;
+                    const n = g?.getNodeById?.(execId) ?? g?._nodes_by_id?.[execId] ?? null;
+                    n?.onExecuted?.(d.output);
+                }
+            }
+        } catch (_) {}
     };
     const onOk = (ev) => {
         if (job.over || !mine(ev)) return;
@@ -3304,6 +3395,8 @@ function watchJob(job, ed) {
     };
     const onErr = (ev) => stop(ev, "运行出错");
     const onInt = (ev) => stop(ev, "被停止");
+    api.addEventListener("execution_start", onStart);
+    api.addEventListener("executed", onExec);
     api.addEventListener("execution_success", onOk);
     api.addEventListener("execution_error", onErr);
     api.addEventListener("execution_interrupted", onInt);
@@ -3395,13 +3488,18 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
         runningAll = true;
         try {
             h3Log(task, `点击运行：任务 ${task}，第 ${start + 1}~${total} 段（共 ${total} 段）${start > 0 ? "（沿用上次的任务，前面的段已完成）" : ""}`);
+            const { execStore, wfStore } = getComfyStores();
+            const targetWf = wfStore?.activeWorkflow ?? null;
+            const wfId = targetWf?.activeState?.id ?? targetWf?.initialState?.id ?? undefined;
+            let p = null;
             let res;
             try {
                 // 拿到要提交的内容：从官方 queuePrompt 截取（Get/Set 之类的虚拟节点也会处理好），或直接用已经拿到的
-                const p = await getData();
+                p = await getData();
                 if (!p?.output) throw new Error("没有截到要提交的内容");
                 const body = {
-                    output: p.output, workflow: p.workflow ?? p.extra_data?.extra_pnginfo?.workflow, client_id: api.clientId, task,
+                    output: p.output, workflow: p.workflow ?? p.extra_data?.extra_pnginfo?.workflow,
+                    extra_data: p.extra_data, workflow_id: wfId, client_id: api.clientId, task,
                     start: start + 1, total, nodes: targets.map((t) => ({ id: String(t.node.id), count: t.count })),
                 };
                 const resp = await api.fetchApi("/h3/run_all", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -3410,8 +3508,24 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
                 res = { ok: false, need_fallback: true, error: String(err?.message || err) };
             }
             if (res.ok) {
-                const job = { task, ids: res.ids || [], segOf: new Map(), total, done: 0, first: start + 1, cur: 0, submissionDone: true, over: false, viaBackend: true };
+                const job = { task, ids: res.ids || [], segOf: new Map(), total, done: 0, first: start + 1, cur: 0, submissionDone: true, over: false, viaBackend: true, workflow: targetWf, workflowId: wfId };
                 (res.ids || []).forEach((id, k) => job.segOf.set(id, (res.segs || [])[k]));
+                if (execStore && targetWf && job.ids.length) {
+                    const now = performance.now();
+                    const nodeKeys = Object.keys(p?.output || {});
+                    for (const pid of job.ids) {
+                        try {
+                            execStore.storeJob?.({
+                                id: pid, nodes: nodeKeys, promptOutput: p?.output || {},
+                                startTime: now, submissionAcceptedAt: now, workflow: targetWf, mode: "canvas",
+                            });
+                        } catch (_) {
+                            try { execStore.registerJobOwner?.(pid, targetWf); } catch (_) {}
+                        }
+                        try { if (wfId) execStore.registerJobWorkflowIdMapping?.(pid, wfId); } catch (_) {}
+                        try { if (execStore.queuedJobs?.[pid]?.outputs) execStore.showJobOutputs?.(pid); } catch (_) {}
+                    }
+                }
                 ed.__h3msJob = job;
                 watchJob(job, ed);
                 ed.setRunText(`已提交 ${job.ids.length} 段，运行中……`);
@@ -3434,6 +3548,7 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
             try { alert(`[H3 多段输入] 运行出现异常：${err?.message || err}`); } catch (_) {}
         } finally {
             runningAll = false;
+            clearVirtualRunJobs();
             for (const t of targets) {
                 const o = Number.isFinite(t.orig) ? t.orig : 0;
                 t.sw.value = o;
@@ -3460,7 +3575,7 @@ function installRunAll() {
         if (!targets.length) return original(...args);
         const capture = async () => {
             captureJob = {};
-            try { await original(...args); } finally { var cap = captureJob; captureJob = null; }
+            try { await original(...args); } finally { var cap = captureJob; captureJob = null; clearVirtualRunJobs(); }
             return cap?.data;
         };
         return doRunAll(targets, capture, (ctx) => submitFromBrowser(original, args, ctx.targets, ctx.main, ctx.ed, ctx.start, ctx.total, ctx.task), () => original(...args));
@@ -3486,7 +3601,7 @@ function patchLoadNode(nodeType) {
             w.computeSize = () => [0, -4];
         }
     };
-    const refresh = (node) => {
+    const refresh = (node, mode = "create") => {
         const mw = getW(node, "读取方式");
         if (!mw) return;
         // 旧版保存在工作流里的取值
@@ -3496,10 +3611,15 @@ function patchLoadNode(nodeType) {
         }
         const hide = mw.value !== "手动";
         hideW(getW(node, "读取编号"), hide);
+        hideW(getW(node, "control_after_generate"), hide);
         hideW(getW(node, "读取文件夹或文件"), hide);
         try {
-            const sz = node.computeSize?.();
-            if (sz && node.size) node.setSize?.([node.size[0], Math.max(sz[1], 30)]);
+            const sz = computeVisibleNodeSize(node);
+            if (sz && node.size) {
+                const h = Math.max(sz[1], 30);
+                if (mode === "create" || mode === "toggle") node.setSize?.([Math.max(node.size[0], sz[0]), h]);
+                else if (node.size[1] < h) node.setSize?.([node.size[0], h]);
+            }
         } catch (_) {}
         app.graph?.setDirtyCanvas?.(true, true);
     };
@@ -3511,17 +3631,17 @@ function patchLoadNode(nodeType) {
             const cb = mw.callback;
             mw.callback = (...a) => {
                 const ret = cb?.apply(mw, a);
-                try { refresh(this); } catch (_) {}
+                try { refresh(this, "toggle"); } catch (_) {}
                 return ret;
             };
         }
-        try { refresh(this); } catch (_) {}
+        try { refresh(this, "create"); } catch (_) {}
         return r;
     };
     const onConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
         const r = onConfigure?.apply(this, arguments);
-        try { refresh(this); } catch (_) {}
+        try { refresh(this, "configure"); } catch (_) {}
         return r;
     };
 }
@@ -3765,12 +3885,21 @@ function migrateGraphData(g) {
 const MERGE_NODE = "H3VideoMerge";
 const MERGE_MANUAL = ["当前段号", "control_after_generate", "总段数", "衔接方式"];   // 「手动」关着时隐藏（后端也不使用）
 function patchMergeNode(nodeType) {
-    const apply = (node) => {
+    const apply = (node, mode = "create") => {
         const man = !!getW(node, "手动")?.value;
         for (const nm of MERGE_MANUAL) showWidget(getW(node, nm), man);
         try {
-            const sz = node.computeSize?.();
-            if (sz && node.size) node.setSize?.([Math.max(node.size[0], sz[0]), sz[1]]);
+            const sz = computeVisibleNodeSize(node);
+            if (sz && node.size) {
+                if (mode === "create") {
+                    node.setSize?.([Math.max(node.size[0], sz[0]), sz[1]]);
+                } else if (mode === "toggle") {
+                    const nextH = hasNodePreview(node) ? Math.max(node.size[1], sz[1]) : sz[1];
+                    node.setSize?.([Math.max(node.size[0], sz[0]), nextH]);
+                } else if (man && node.size[1] < sz[1]) {
+                    node.setSize?.([Math.max(node.size[0], sz[0]), sz[1]]);
+                }
+            }
         } catch (_) {}
         app.graph?.setDirtyCanvas?.(true, true);
     };
@@ -3780,7 +3909,7 @@ function patchMergeNode(nodeType) {
             if (!w || w.__h3fold) continue;
             w.__h3fold = true;
             const cb = w.callback;
-            w.callback = function () { const r = cb?.apply(this, arguments); try { apply(node); } catch (_) {} return r; };
+            w.callback = function () { const r = cb?.apply(this, arguments); try { apply(node, "toggle"); } catch (_) {} return r; };
         }
     };
     const onCreated = nodeType.prototype.onNodeCreated;
@@ -3789,14 +3918,14 @@ function patchMergeNode(nodeType) {
         try {
             const c = getW(this, "control_after_generate");
             if (c && c.value === "randomize") c.value = "fixed";  // 「当前段号」的运行后控制默认固定（读取旧工作流时由保存的值覆盖）
-            hook(this); apply(this);
+            hook(this); apply(this, "create");
         } catch (err) { console.error("[H3 视频合并] 折叠初始化失败：", err); }
         return r;
     };
     const onCfg = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
         const r = onCfg?.apply(this, arguments);
-        try { hook(this); apply(this); } catch (_) {}
+        try { hook(this); apply(this, "configure"); } catch (_) {}
         return r;
     };
 }
@@ -3839,7 +3968,8 @@ app.registerExtension({
         nodeType.prototype.onConnectionsChange = function (type, index) {
             const r = onConn?.apply(this, arguments);
             try {
-                if (type === 1 && [GLOBAL_INPUT, LOCAL_INPUT].includes(this.inputs?.[index]?.name)) this.__h3ms?.rerender();
+                const nm = this.inputs?.[index]?.name || "";
+                if (type === 1 && (nm === GLOBAL_INPUT || /^第\d+段提示词$/.test(nm))) this.__h3ms?.rerender();
             } catch (_) {}
             return r;
         };

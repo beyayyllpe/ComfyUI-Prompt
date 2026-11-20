@@ -423,6 +423,32 @@ def h3t_ms_pick(prompt, uid=None):
     return None, None
 
 
+def h3t_linked_fp(prompt, ms_id):
+    """「第 N 段提示词」「全局提示词」连了线的：把连线上游节点的输入算成指纹，改了文字就不会误用旧潜空间。返回 {段索引(0起): 指纹, "g": 全局指纹}。"""
+    out = {}
+    try:
+        node = prompt.get(str(ms_id)) if ms_id is not None else None
+        if not isinstance(node, dict):
+            return out
+
+        def fp_of(v):
+            ids = {str(v[0])} | h3t_upstream(prompt, str(v[0]))
+            items = {k: (prompt.get(k) or {}).get("inputs") for k in sorted(ids) if isinstance(prompt.get(k), dict)}
+            return _hl.sha1(_js.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+        for name, v in (node.get("inputs") or {}).items():
+            if not (isinstance(v, list) and len(v) == 2):
+                continue
+            m = _re.match(r"^第(\d+)段提示词$", str(name))
+            if m:
+                out[int(m.group(1)) - 1] = fp_of(v)
+            elif name == "全局提示词":
+                out["g"] = fp_of(v)
+    except Exception:
+        pass
+    return out
+
+
 def h3t_context(prompt, uid=None):
     """没有任务编号（手动单段运行）或找不到「H3 多段输入」节点时返回 None，各节点就按自己的控件手动工作。
     uid：调用这个函数的节点编号。工作流里有多个多段输入时，靠它找到连在自己上游的那一个。"""
@@ -462,6 +488,9 @@ def h3t_context(prompt, uid=None):
             salt = {"video": [v.get("file"), v.get("start"), v.get("end")], "cuts": tl.get("cuts"),
                     "ve": [ve["mp"], ve["join"], ve["head"]]}
             fps = [h3t_seg_fp({**s, "ve_salt": salt}) if isinstance(s, dict) else h3t_seg_fp(s) for s in segs]
+        lk = h3t_linked_fp(prompt, ms_id)
+        if lk:  # 分段提示词连了线：把上游文字算进指纹
+            fps = [_hl.sha1((str(f) + repr(lk.get(i)) + repr(lk.get("g"))).encode("utf-8")).hexdigest()[:16] for i, f in enumerate(fps)]
         return {
             "task": task,
             "ms_id": ms_id,
@@ -828,7 +857,7 @@ class MiniMaxH3JointDecode:
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        return float("nan")
+        return __import__("time").time_ns()
 
     @h3t_logged("H3 联合解码")
     def decode(self, **kw):

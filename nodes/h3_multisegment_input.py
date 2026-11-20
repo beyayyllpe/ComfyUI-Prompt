@@ -103,7 +103,6 @@ def parse_timeline(text: str) -> dict:
             raise TimelineError(f"第 {i + 1} 段格式不对。")
         seg = {
             "prompt": str(sr.get("prompt") or ""),
-            "use_common": bool(sr.get("use_common", True)),
             "first": _clean_one(sr.get("first")),
             "last": _clean_one(sr.get("last")),
             "guides": _clean_items(sr.get("guides"), f"第 {i + 1} 段的引导图片"),
@@ -111,6 +110,8 @@ def parse_timeline(text: str) -> dict:
         for _k, (key, _tag, _mx, _cn) in KINDS.items():
             seg[key] = _clean_items(sr.get(key), f"第 {i + 1} 段的{_cn}")
         segments.append(seg)
+    if len(segments) > SEG_PROMPT_MAX:
+        raise TimelineError(f"最多 {SEG_PROMPT_MAX} 段（现在 {len(segments)} 段）。")
     out = {"common": common, "segments": segments}
     video = data.get("video") if isinstance(data.get("video"), dict) else {}
     out["video"] = {"file": str(video.get("file") or "").replace("\\", "/").strip(),
@@ -205,14 +206,13 @@ def resolve_segment(timeline: dict, index: int, mode: str = MODE_REF, common_pro
             )
 
     free_av = mode == MODE_VE
+    # 规则：本段有提示词就只用本段（不拼接全局）；本段为空才用全局提示词；两个都空就不带提示词正常生成。
     seg_prompt = _resolve_prompt(seg["prompt"].strip(), common_counts, seg_counts, seg_no, free_av)
-    common_text = ""
-    if seg["use_common"]:
+    if seg_prompt.strip():
+        prompt = seg_prompt
+    else:
         raw_common = common["prompt"] if common_prompt is None else str(common_prompt)
-        common_text = _resolve_prompt(raw_common.strip(), common_counts, seg_counts, seg_no, free_av)
-    prompt = f"{common_text}\n\n{seg_prompt}" if (common_text and seg_prompt) else (common_text or seg_prompt)
-    if not prompt.strip() and mode != MODE_VE:  # 视频编辑可以不写提示词（比如只做超分放大）
-        raise TimelineError(f"第 {seg_no} 段的提示词是空的（公共提示词也没有）。")
+        prompt = _resolve_prompt(raw_common.strip(), common_counts, seg_counts, seg_no, free_av)
 
     guides = [x["file"] for x in seg["guides"]]
     if len(guides) > GUIDE_MAX:
@@ -878,6 +878,32 @@ def h3t_ms_pick(prompt, uid=None):
     return None, None
 
 
+def h3t_linked_fp(prompt, ms_id):
+    """「第 N 段提示词」「全局提示词」连了线的：把连线上游节点的输入算成指纹，改了文字就不会误用旧潜空间。返回 {段索引(0起): 指纹, "g": 全局指纹}。"""
+    out = {}
+    try:
+        node = prompt.get(str(ms_id)) if ms_id is not None else None
+        if not isinstance(node, dict):
+            return out
+
+        def fp_of(v):
+            ids = {str(v[0])} | h3t_upstream(prompt, str(v[0]))
+            items = {k: (prompt.get(k) or {}).get("inputs") for k in sorted(ids) if isinstance(prompt.get(k), dict)}
+            return _hl.sha1(_js.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+        for name, v in (node.get("inputs") or {}).items():
+            if not (isinstance(v, list) and len(v) == 2):
+                continue
+            m = _re.match(r"^第(\d+)段提示词$", str(name))
+            if m:
+                out[int(m.group(1)) - 1] = fp_of(v)
+            elif name == "全局提示词":
+                out["g"] = fp_of(v)
+    except Exception:
+        pass
+    return out
+
+
 def h3t_context(prompt, uid=None):
     """没有任务编号（手动单段运行）或找不到「H3 多段输入」节点时返回 None，各节点就按自己的控件手动工作。
     uid：调用这个函数的节点编号。工作流里有多个多段输入时，靠它找到连在自己上游的那一个。"""
@@ -917,6 +943,9 @@ def h3t_context(prompt, uid=None):
             salt = {"video": [v.get("file"), v.get("start"), v.get("end")], "cuts": tl.get("cuts"),
                     "ve": [ve["mp"], ve["join"], ve["head"]]}
             fps = [h3t_seg_fp({**s, "ve_salt": salt}) if isinstance(s, dict) else h3t_seg_fp(s) for s in segs]
+        lk = h3t_linked_fp(prompt, ms_id)
+        if lk:  # 分段提示词连了线：把上游文字算进指纹
+            fps = [_hl.sha1((str(f) + repr(lk.get(i)) + repr(lk.get("g"))).encode("utf-8")).hexdigest()[:16] for i, f in enumerate(fps)]
         return {
             "task": task,
             "ms_id": ms_id,
@@ -1108,36 +1137,14 @@ def h3t_ve_plan(tl, total_frames):
 # ==== H3 TASK COMMON END ====
 
 
-def h3t_ve_link_prompts(tl, data, kw):
-    """视频编辑：接了「全局提示词」/「局部提示词」输入时，以连进来的文字为准，替换界面里写的提示词。
-    没接线就不动（界面已经把提示词写进各段）。局部文字用一行「---」分段；某段留空就用全局。"""
-    if not isinstance(kw, dict):
+def apply_linked_prompts(tl, kw):
+    """「第 N 段提示词」口接了线的，用连进来的文字替换第 N 段的提示词；没接线的段用界面里写的。"""
+    if not isinstance(kw, dict) or not isinstance(tl, dict):
         return tl
-    gin, lin = kw.get(W_GIN), kw.get(W_LIN)
-    if gin is None and lin is None:
-        return tl
-    try:
-        raw = json.loads(data) if isinstance(data, str) and data.strip() else {}
-    except ValueError:
-        raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
-    g = str(raw.get("gprompt") or "") if gin is None else str(gin)
-    if lin is None:
-        ls = [str(x or "") for x in (raw.get("lprompts") or [])]
-        local_on = raw.get("pmode") == "local"
-    else:
-        parts = [[]]
-        for line in str(lin).split("\n"):
-            if line.strip() == "---":
-                parts.append([])
-            else:
-                parts[-1].append(line)
-        ls = ["\n".join(x).strip() for x in parts]
-        local_on = True  # 接了局部输入：就用局部（空段仍用全局）
     for i, seg in enumerate(tl.get("segments", [])):
-        loc = ls[i].strip() if i < len(ls) else ""
-        seg["prompt"] = loc if (local_on and loc) else g
+        key = seg_input_name(i + 1)
+        if kw.get(key) is not None:
+            seg["prompt"] = str(kw[key])
     return tl
 
 
@@ -1146,7 +1153,9 @@ W_DATA = "时间线数据"
 W_MODE = "生成模式"
 W_COMMON = "公共提示词"  # 旧名：已不再作为输入口（保留常量只为兼容）
 W_GIN = "全局提示词"  # 视频编辑：接进来的文字替换界面里的全局提示词
-W_LIN = "局部提示词"  # 视频编辑：接进来的文字替换局部提示词；用一行「---」分成各段（按段顺序，空段用全局）
+SEG_PROMPT_MAX = 20  # 「第 N 段提示词」输入口的上限（每段一个口）
+def seg_input_name(i):
+    return f"第{i}段提示词"
 W_SEG = "输出第几段"
 W_EDGE = "参考视频最大边长"
 W_TASK = "任务编号"
@@ -1366,10 +1375,10 @@ class H3MultiSegmentInput:
                     "forceInput": True,
                     "tooltip": "全局提示词：参考生视频 / 首尾帧 / 视频编辑都生效。可接其他提示词节点；连接后，全局框里写的内容不再使用，改用连进来的文字。",
                 }),
-                W_LIN: ("STRING", {
+                **{seg_input_name(i): ("STRING", {
                     "forceInput": True,
-                    "tooltip": "视频编辑模式：可接其他提示词节点。连接后，局部提示词框里写的内容不再使用。文字用一行「---」分成各段，按段顺序对应；某段是空的就用全局提示词。",
-                }),
+                    "tooltip": f"第 {i} 段的提示词。接了线就用连进来的文字（空的话这一段用全局提示词）；没接线就用界面里第 {i} 段写的内容。",
+                }) for i in range(1, SEG_PROMPT_MAX + 1)},
                 W_TASK: ("STRING", {
                     "default": "",
                     "tooltip": "由界面在「输出第几段=0」跑全部段时自动填写（时间戳），不用管。保存/读取/合并节点靠它找到同一个任务的文件；手动单段运行时保持为空。",
@@ -1412,7 +1421,8 @@ class H3MultiSegmentInput:
         mode = kw.get(W_MODE, MODE_REF)
         h = hashlib.sha1()
         h.update(str(data).encode("utf-8", "ignore"))
-        h.update(f"|{seg}|{edge}|{mode}|{kw.get(W_GIN)}|{kw.get(W_LIN)}|{kw.get(W_TASK, '')}|{kw.get(W_TOEND, False)}|{kw.get(W_JOIN, '')}|{kw.get(W_HEAD, '')}|{kw.get(W_FPS, 0)}".encode("utf-8", "ignore"))
+        h.update(json.dumps([kw.get(seg_input_name(i)) for i in range(1, SEG_PROMPT_MAX + 1)], ensure_ascii=False).encode("utf-8", "ignore"))
+        h.update(f"|{seg}|{edge}|{mode}|{kw.get(W_GIN)}|{kw.get(W_TASK, '')}|{kw.get(W_TOEND, False)}|{kw.get(W_JOIN, '')}|{kw.get(W_HEAD, '')}|{kw.get(W_FPS, 0)}".encode("utf-8", "ignore"))
         try:
             if mode == MODE_VE:
                 tl0 = parse_timeline(data)
@@ -1424,7 +1434,7 @@ class H3MultiSegmentInput:
                         except Exception:
                             h.update(f"|{rel}:missing".encode())
                 return h.hexdigest()
-            res = resolve_segment(parse_timeline(data), int(seg) - 1, mode, common)
+            res = resolve_segment(apply_linked_prompts(parse_timeline(data), kw), int(seg) - 1, mode, kw.get(W_GIN))
             names = [f for fl in res["files"].values() for f in fl] + list(res["guides"])
             names += [f for f in (res["first"], res["last"]) if f]
             for rel in names:
@@ -1522,8 +1532,6 @@ class H3MultiSegmentInput:
             fps_in = 0.0
         mode = kw.get(W_MODE, MODE_REF)
         common = kw.get(W_GIN)
-        if isinstance(common, str) and not common.strip():
-            common = None
         if mode == MODE_VE:
             return self._run_ve(task, data, seg, common, edge, kw)
         if seg < 1:
@@ -1532,7 +1540,7 @@ class H3MultiSegmentInput:
                 "当前没有这样提交（可能是用 API 直接提交，或前端脚本没加载）。请改填具体的段号，或用界面上的运行按钮。"
             )
         try:
-            tl = parse_timeline(data)
+            tl = apply_linked_prompts(parse_timeline(data), kw)
             res = resolve_segment(tl, seg - 1, mode, common)
         except TimelineError as exc:
             raise ValueError(f"[H3 多段输入] {exc}") from None
@@ -1579,7 +1587,7 @@ class H3MultiSegmentInput:
                              "当前没有这样提交（可能是用 API 直接提交，或前端脚本没加载）。请用界面上的运行按钮，或填具体的段号。")
         try:
             tl = h3t_ve_apply(parse_timeline(data), kw, (kw or {}).get("prompt"), (kw or {}).get("unique_id"))
-            h3t_ve_link_prompts(tl, data, kw)
+            apply_linked_prompts(tl, kw)
             n_seg = len(tl["segments"])
             if seg > n_seg:
                 raise TimelineError(f"「输出第几段」是 {seg}，但时间轴只有 {n_seg} 段。")
@@ -1843,7 +1851,17 @@ def _submit_all(bases, data):
         if not isinstance(node, dict) or node.get("class_type") != H3T_MS_TYPE:
             return {"ok": False, "error": f"提交内容里找不到「H3 多段输入」节点 #{n.get('id')}。"}
     client_id = data.get("client_id")
-    extra = {"extra_pnginfo": {"workflow": data["workflow"]}} if data.get("workflow") is not None else {}
+    extra_raw = data.get("extra_data")
+    extra = copy.deepcopy(extra_raw) if isinstance(extra_raw, dict) else {}
+    if data.get("workflow") is not None:
+        pnginfo = extra.get("extra_pnginfo")
+        if not isinstance(pnginfo, dict):
+            pnginfo = {}
+            extra["extra_pnginfo"] = pnginfo
+        pnginfo["workflow"] = data["workflow"]
+    wf_id = data.get("workflow_id")
+    if isinstance(wf_id, str) and wf_id.strip():
+        extra["workflow_id"] = wf_id.strip()
     jobs, base_ok = [], None
     h3t_log(task, f"开始提交第 {start}~{total} 段（共 {total} 段）。")
     for seg in range(start, total + 1):

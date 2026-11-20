@@ -437,6 +437,32 @@ def h3t_ms_pick(prompt, uid=None):
     return None, None
 
 
+def h3t_linked_fp(prompt, ms_id):
+    """「第 N 段提示词」「全局提示词」连了线的：把连线上游节点的输入算成指纹，改了文字就不会误用旧潜空间。返回 {段索引(0起): 指纹, "g": 全局指纹}。"""
+    out = {}
+    try:
+        node = prompt.get(str(ms_id)) if ms_id is not None else None
+        if not isinstance(node, dict):
+            return out
+
+        def fp_of(v):
+            ids = {str(v[0])} | h3t_upstream(prompt, str(v[0]))
+            items = {k: (prompt.get(k) or {}).get("inputs") for k in sorted(ids) if isinstance(prompt.get(k), dict)}
+            return _hl.sha1(_js.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+        for name, v in (node.get("inputs") or {}).items():
+            if not (isinstance(v, list) and len(v) == 2):
+                continue
+            m = _re.match(r"^第(\d+)段提示词$", str(name))
+            if m:
+                out[int(m.group(1)) - 1] = fp_of(v)
+            elif name == "全局提示词":
+                out["g"] = fp_of(v)
+    except Exception:
+        pass
+    return out
+
+
 def h3t_context(prompt, uid=None):
     """没有任务编号（手动单段运行）或找不到「H3 多段输入」节点时返回 None，各节点就按自己的控件手动工作。
     uid：调用这个函数的节点编号。工作流里有多个多段输入时，靠它找到连在自己上游的那一个。"""
@@ -476,6 +502,9 @@ def h3t_context(prompt, uid=None):
             salt = {"video": [v.get("file"), v.get("start"), v.get("end")], "cuts": tl.get("cuts"),
                     "ve": [ve["mp"], ve["join"], ve["head"]]}
             fps = [h3t_seg_fp({**s, "ve_salt": salt}) if isinstance(s, dict) else h3t_seg_fp(s) for s in segs]
+        lk = h3t_linked_fp(prompt, ms_id)
+        if lk:  # 分段提示词连了线：把上游文字算进指纹
+            fps = [_hl.sha1((str(f) + repr(lk.get(i)) + repr(lk.get("g"))).encode("utf-8")).hexdigest()[:16] for i, f in enumerate(fps)]
         return {
             "task": task,
             "ms_id": ms_id,
@@ -1922,13 +1951,158 @@ class H3SeparateAVLatent:
         return (video_latent, audio_latent)
 
 
+# ---- 旧工作流兼容节点（原 h3_video_chain_nodes_v1_5.py）：只为打开旧存档，不建议新工作流使用
+class MiniMaxH3LatentLoad:
+    """Load a paired H3 AV latent; accepts files produced by the old Motion Context saver."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "读取文件夹或文件": (
+                    "STRING",
+                    {"default": "h3_latent_chain", "tooltip": "默认读取 output/h3_latent_chain；旧 H3 Motion Context 文件可将这里改为 h3_context。"},
+                ),
+                "读取编号": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 9999,
+                        "step": 1,
+                        "control_after_generate": "fixed",
+                        "tooltip": "第一段保持 0（不读取上一段）；右侧控制方式选‘递增’，生成后自动变为 1，第二段读取第 1 段。",
+                    },
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    FUNCTION = "load_latent"
+    CATEGORY = CATEGORY
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        try:
+            clip_index = int(kwargs["读取编号"])
+            if clip_index == 0:
+                return "first-clip-no-previous-latent"
+            path = _resolve_output_path(kwargs["读取文件夹或文件"], clip_index)
+            st = os.stat(path)
+            return f"{path}:{st.st_mtime_ns}:{st.st_size}"
+        except Exception:
+            # An unresolved file must not be served from a stale node cache.
+            return float("NaN")
+
+    def load_latent(self, **kwargs):
+        if _st_load is None:
+            raise RuntimeError("当前 Python 环境没有 safetensors，无法读取 H3 潜空间。")
+        clip_index = int(kwargs["读取编号"])
+        if clip_index == 0:
+            return (None,)
+        path = _resolve_output_path(kwargs["读取文件夹或文件"], clip_index)
+        data = _st_load(path)
+        if "video" not in data or "audio" not in data:
+            raise ValueError(
+                f"文件不是 H3 AV 潜空间文件（缺少 video/audio）：{path}。"
+                "普通 ComfyUI Save Latent 文件不能作为 H3 AV 潜空间读取。"
+            )
+        video = data["video"].contiguous().clone()
+        audio = data["audio"].contiguous().clone()
+        # Validate before exposing it to the graph.
+        _split_h3_latent({"samples": [video, audio]}, "读取的文件")
+        latent = {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
+        return (latent,)
+
+
+class MiniMaxH3OverlapTrim:
+    """Trim the duplicated decoded image prefix and the same duration from audio."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "图像": ("IMAGE", {"tooltip": "连接 H3 视频 VAE 解码后的图像序列。"}),
+                "修剪帧数": ("INT", {"default": 22, "min": 0, "max": 4096, "step": 1, "tooltip": "这里手动输入与前缀复制节点相同的重叠帧数。第二段及以后通常填 22；第一段填 0。"}),
+            },
+            "optional": {
+                "音频": ("AUDIO", {"tooltip": "连接同一段 H3 音频 VAE 解码后的音频；无音频时可不连接。"}),
+                "帧率": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 240.0, "step": 0.001, "tooltip": "必须与最终视频帧率一致；你的 H3 工作流通常使用 24 帧/秒。"}),
+                "音频尾长匹配": ("BOOLEAN", {"default": True, "tooltip": "开启后，修剪音频开头后再把音频长度校准到剩余视频时长：过长则截短，过短则在末尾补静音，避免每段累计约 8ms 的音画漂移。"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO")
+    RETURN_NAMES = ("图像", "音频")
+    FUNCTION = "trim_overlap"
+    CATEGORY = CATEGORY
+
+    def trim_overlap(self, **kwargs):
+        images = kwargs["图像"]
+        trim_frames = max(0, int(kwargs["修剪帧数"]))
+        audio = kwargs.get("音频")
+        fps = float(kwargs.get("帧率", 24.0))
+        match_tail = bool(kwargs.get("音频尾长匹配", True))
+
+        if fps <= 0:
+            raise ValueError("帧率必须大于 0。")
+        if not torch.is_tensor(images) or images.ndim != 4:
+            raise ValueError("图像输入应为 ComfyUI IMAGE，形状为 [帧数, 高, 宽, 通道]。")
+
+        total_frames = int(images.shape[0])
+        if trim_frames >= total_frames and trim_frames > 0:
+            raise ValueError(f"要修剪 {trim_frames} 帧，但输入只有 {total_frames} 帧。")
+        output_images = images[trim_frames:] if trim_frames else images
+        output_audio = audio
+
+        if audio is not None:
+            if not isinstance(audio, dict) or "waveform" not in audio or "sample_rate" not in audio:
+                raise ValueError("音频输入格式不正确，缺少 waveform 或 sample_rate。")
+            waveform = audio["waveform"]
+            sample_rate = int(audio["sample_rate"])
+            if not torch.is_tensor(waveform) or waveform.ndim < 2 or sample_rate <= 0:
+                raise ValueError("音频 waveform 或 sample_rate 无效。")
+
+            cut_samples = int(round((trim_frames / fps) * sample_rate))
+            audio_samples = int(waveform.shape[-1])
+            if cut_samples >= audio_samples and trim_frames > 0:
+                raise ValueError(
+                    f"修剪 {trim_frames} 帧需要删除 {cut_samples} 个音频采样，"
+                    f"但音频只有 {audio_samples} 个采样。请检查帧率或音频输入。"
+                )
+            # Remove exactly the same elapsed time from decoded audio.
+            waveform = waveform[..., cut_samples:] if cut_samples else waveform
+
+            if match_tail:
+                frames_left = total_frames - trim_frames
+                wanted_samples = int(round(frames_left / fps * sample_rate))
+                have_samples = int(waveform.shape[-1])
+                if have_samples > wanted_samples:
+                    waveform = waveform[..., :wanted_samples]
+                elif have_samples < wanted_samples:
+                    # H3's 40 Hz audio grid rounds to the nearest step. If it
+                    # leaves a short tail, silence is the only honest fill.
+                    waveform = torch.nn.functional.pad(
+                        waveform, (0, wanted_samples - have_samples)
+                    )
+
+            output_audio = {**audio, "waveform": waveform}
+
+        return (output_images, output_audio)
+
+
 NODE_CLASS_MAPPINGS = {
+    "MiniMaxH3LatentLoad": MiniMaxH3LatentLoad,
+    "MiniMaxH3OverlapTrim": MiniMaxH3OverlapTrim,
     "MiniMaxH3LatentPrefixCopy": MiniMaxH3LatentPrefixCopy,
     "MiniMaxH3LatentSave": MiniMaxH3LatentSave,
     "H3SeparateAVLatent": H3SeparateAVLatent,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "MiniMaxH3LatentLoad": "H3 潜空间读取（旧）",
+    "MiniMaxH3OverlapTrim": "H3 续接重叠帧修剪（旧）",
     "MiniMaxH3LatentPrefixCopy": "H3 潜空间前缀复制",
     "MiniMaxH3LatentSave": "H3 潜空间保存",
     "H3SeparateAVLatent": "H3 音视频潜空间分离",
