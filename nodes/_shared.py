@@ -315,7 +315,7 @@ def call_ai(provider_name, model, key, system, user_text, temperature,
     if style == "anthropic":
         url     = base + "/messages"
         headers = {"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
-        minimal = {"model": model, "max_tokens": 6000 if thinking else 1500,
+        minimal = {"model": model, "max_tokens": 8192 if thinking else 4096,
                    "system": system, "messages": [{"role": "user", "content": user_content}]}
         payload = dict(minimal, temperature=temperature, **think_params)
         parse   = lambda d: "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")

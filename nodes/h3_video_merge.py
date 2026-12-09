@@ -1364,8 +1364,17 @@ class H3VideoMerge:
         if not ve.get("video"):
             h3t_log(task, "音频来源=原视频音频，但任务登记表里没有源视频信息（不是视频编辑任务？），成片保持无声。", logging.WARNING)
             return
-        src = os.path.join(folder_paths.get_input_directory(), str(ve["video"]).replace("/", os.sep))
-        if not os.path.isfile(src):
+        raw_v = str(ve["video"]).replace("\\", "/").strip()
+        src_type = "input"
+        for suffix, stype in ((" [output]", "output"), (" [input]", "input")):
+            if raw_v.lower().endswith(suffix):
+                raw_v = raw_v[: -len(suffix)].strip()
+                src_type = stype
+                break
+        raw_v = raw_v.lstrip("/")
+        base_dir = os.path.realpath(folder_paths.get_output_directory() if src_type == "output" else folder_paths.get_input_directory())
+        src = os.path.realpath(os.path.join(base_dir, raw_v.replace("/", os.sep)))
+        if src == base_dir or not src.startswith(base_dir + os.sep) or not os.path.isfile(src):
             h3t_log(task, f"找不到源视频 {ve['video']}，无法贴原视频音轨，成片保持无声。", logging.WARNING)
             return
         secs = float(ve.get("total") or 0) / float(ve.get("fps") or fps)

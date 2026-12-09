@@ -163,10 +163,31 @@ function syncImageInputs(node, cfg) {
 
 
 
+const LEGACY_VP_INPUTS = new Set(["上一段结尾", "锁定设定", "我的具体要求", "台词", "不要出现的东西"]);
+
 function pinVideoPromptInputsTop(node) {
   if (!node || !Array.isArray(node.inputs)) return;
   const cls = node.constructor?.comfyClass || node.comfyClass || node.type;
   if (cls !== "VideoPromptWriter") return;
+
+  const g = node.graph || app.rootGraph || app.graph;
+  const links = g?.links;
+  const getLink = (id) => (links instanceof Map ? links.get(id) : links?.[id]);
+  // LGraph.configure 可能在节点 configure 后才填充 links；若连线对象尚未就绪，跳过并交给 afterConfigureGraph 统一重排。
+  for (const inp of node.inputs) {
+    if (inp?.link != null && !getLink(inp.link)) return;
+  }
+
+  // 旧工作流里已下线的输入槽（含已删控件留下的空壳插槽），先删掉
+  let removed = false;
+  const liveWidgets = new Set((node.widgets || []).map((w) => w?.name));
+  for (let i = node.inputs.length - 1; i >= 0; i--) {
+    const nm = node.inputs[i]?.name;
+    if (LEGACY_VP_INPUTS.has(nm) && !liveWidgets.has(nm) && typeof node.removeInput === "function") {
+      node.removeInput(i);
+      removed = true;
+    }
+  }
 
   const isWidget = (inp) => !!(inp && inp.widget);
   const isAutogrow = (inp) => !!(inp && !inp.widget && (inp.name === "参考图" || String(inp.name || "").startsWith("参考图.")));
@@ -183,14 +204,12 @@ function pinVideoPromptInputsTop(node) {
     slotMap.set(oldIdx, newIdx);
     if (newIdx !== oldIdx) changed = true;
   });
-  if (!changed) return;
-
-  const g = node.graph || app.rootGraph || app.graph;
-  const links = g?.links;
-  const getLink = (id) => (links instanceof Map ? links.get(id) : links?.[id]);
-  // LGraph.configure 可能在节点 configure 后才填充 links；若连线对象尚未就绪，跳过并交给 afterConfigureGraph 统一重排。
-  for (const inp of node.inputs) {
-    if (inp?.link != null && !getLink(inp.link)) return;
+  if (!changed) {
+    if (removed) {
+      node.setDirtyCanvas?.(true, true);
+      app.graph?.setDirtyCanvas?.(true, true);
+    }
+    return;
   }
   for (const [oldIdx, newIdx] of slotMap.entries()) {
     const inp = node.inputs[oldIdx];
@@ -204,6 +223,27 @@ function pinVideoPromptInputsTop(node) {
   app.graph?.setDirtyCanvas?.(true, true);
 }
 
+// 接了「源视频」：视频时长自动变 0 并置灰（后端按实际帧数算秒数）；断开后恢复原来的秒数
+function syncVideoDurationWidget(node) {
+  if (!node || !Array.isArray(node.inputs)) return;
+  const cls = node.constructor?.comfyClass || node.comfyClass || node.type;
+  if (cls !== "VideoPromptWriter") return;
+  const durW = findWidget(node, "视频时长");
+  if (!durW) return;
+  const srcInp = node.inputs.find((i) => i && i.name === "源视频");
+  const linked = !!(srcInp && srcInp.link != null);
+  if (linked) {
+    if (!durW.disabled && Number(durW.value) > 0) node.__cnPrevDur = Number(durW.value);
+    if (Number(durW.value) !== 0) durW.value = 0;
+    durW.disabled = true;
+  } else {
+    if (durW.disabled || Number(durW.value) === 0) durW.value = node.__cnPrevDur || 5;
+    durW.disabled = false;
+  }
+  node.setDirtyCanvas?.(true, true);
+  app.graph?.setDirtyCanvas?.(true, true);
+}
+
 function pinAllVideoPromptNodes(graph) {
   const seen = new Set();
   const walk = (g) => {
@@ -211,6 +251,7 @@ function pinAllVideoPromptNodes(graph) {
     seen.add(g);
     for (const node of g.nodes ?? g._nodes ?? []) {
       pinVideoPromptInputsTop(node);
+      syncVideoDurationWidget(node);
       if (node?.isSubgraphNode?.() || node?.subgraph) walk(node.subgraph);
     }
     if (g.subgraphs?.values) {
@@ -226,11 +267,13 @@ app.registerExtension({
 
   nodeCreated(node) {
     pinVideoPromptInputsTop(node);
-    queueMicrotask(() => pinVideoPromptInputsTop(node));
+    syncVideoDurationWidget(node);
+    queueMicrotask(() => { pinVideoPromptInputsTop(node); syncVideoDurationWidget(node); });
   },
 
   loadedGraphNode(node) {
     pinVideoPromptInputsTop(node);
+    syncVideoDurationWidget(node);
   },
 
   afterConfigureGraph() {
@@ -332,7 +375,7 @@ app.registerExtension({
         setTimeout(() => syncImageInputs(node, cfg), 0);
       } else if (type === 1 && nodeData.name === "VideoPromptWriter") {
         const self = this;
-        queueMicrotask(() => pinVideoPromptInputsTop(self));
+        queueMicrotask(() => { pinVideoPromptInputsTop(self); syncVideoDurationWidget(self); });
       }
       return r;
     };
@@ -352,7 +395,23 @@ app.registerExtension({
 
     const onConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function (info) {
-      const r = onConfigure?.apply(this, arguments);
+      let args = arguments;
+      if (
+        nodeData.name === "VideoPromptWriter" &&
+        info &&
+        !info?.properties?.cn_values &&
+        Array.isArray(info?.widgets_values) &&
+        info.widgets_values.length >= 20 &&
+        info.widgets_values.length <= 21
+      ) {
+        // 旧存档没有按名字保存的 cn_values 时，按位置剔除已下线控件的值，避免后面的参数串位
+        //   21 个：含锁定设定 + 我的具体要求 + 台词 + 不要出现的东西（从第 13 位起 4 个）
+        //   20 个：只含后三个（从第 13 位起 3 个）
+        const wv = info.widgets_values.slice();
+        wv.splice(13, wv.length === 21 ? 4 : 3);
+        args = [{ ...info, widgets_values: wv }, ...Array.prototype.slice.call(arguments, 1)];
+      }
+      const r = onConfigure?.apply(this, args);
       const self = this;
       if (DYNAMIC_IMG_TYPES[nodeData.name]) {
         const cfg = DYNAMIC_IMG_TYPES[nodeData.name];
@@ -360,9 +419,14 @@ app.registerExtension({
       }
       const vals = info?.properties?.cn_values;
       if (vals) {
+        const cleanVals = { ...vals };
+        delete cleanVals["锁定设定"];
+        delete cleanVals["我的具体要求"];
+        delete cleanVals["台词"];
+        delete cleanVals["不要出现的东西"];
         for (const w of this.widgets || []) {
-          if (w?.name && w.type !== "button" && Object.prototype.hasOwnProperty.call(vals, w.name)) {
-            w.value = vals[w.name];
+          if (w?.name && w.type !== "button" && Object.prototype.hasOwnProperty.call(cleanVals, w.name)) {
+            w.value = cleanVals[w.name];
           }
         }
       }

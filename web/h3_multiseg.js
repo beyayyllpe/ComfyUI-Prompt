@@ -45,8 +45,8 @@ export const OUT_LAYOUT = (() => {
         L.push({ name: `引导图片${r}`, type: "IMAGE", kind: "guide", n: r });
     }
     for (let r = 7; r <= 9; r++) L.push({ name: `参考图${r}`, type: "IMAGE", kind: "img", n: r });
-    // 三个模式共用这些口、含义各不相同，后端把它们全部声明成任意类型 "*"，这里保持一致
-    return L.map((o) => ({ ...o, type: "*" }));
+    // 按真实数据类型暴露给前端画布，防止误把音频接到 VAE 等不同类型口；SetNode 等 "*" 口仍可直接接入
+    return L;
 })();
 // 首尾帧模式的输出口排布（位置固定，引导图片只在末尾追加）
 const FL_NAMES = ["首帧", "尾帧", "提示词", ...Array.from({ length: 6 }, (_, i) => `引导图片${i + 1}`)];
@@ -81,6 +81,12 @@ export function lastNeededOutput(state, mode = MODE_REF) {
 export function outputName(index, mode) {
     if (mode === MODE_FL) return FL_NAMES[index];
     return OUT_LAYOUT[index].name;
+}
+
+/** 输出口在当前模式下对应的前端类型，用于画布防接错校验 */
+export function outputType(index, mode) {
+    if (mode === MODE_FL) return index === 2 ? "STRING" : "IMAGE";
+    return OUT_LAYOUT[index]?.type || "*";
 }
 
 /* ----------------------------------------------------------------- 数据 */
@@ -356,6 +362,61 @@ const CSS = `
 .h3ms .err{margin-top:4px;color:#ff7b7b;font-size:12px}
 .h3ms .hint{color:#888;font-size:12px;margin-top:4px}
 .h3ms .card .thumb{cursor:zoom-in}
+.h3ms .card .srcb{position:absolute;right:4px;top:4px;background:rgba(16,22,28,.78);color:#8fd;font-size:10px;padding:0 5px;border-radius:6px}
+.h3ms-pk{position:fixed;inset:0;z-index:100001;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;font:13px/1.4 sans-serif;color:#e6e6e8;user-select:none}
+.h3ms-pk *{box-sizing:border-box}
+.h3ms-pk .dlg{position:relative;width:min(680px,92vw);max-height:min(78vh,660px);background:#232428;border:1px solid #3c3e45;border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.65);display:flex;flex-direction:column;overflow:hidden}
+.h3ms-pk .pk-top{display:flex;align-items:center;justify-content:space-between;padding:12px 14px 8px;gap:10px}
+.h3ms-pk .pk-tabs{display:flex;gap:4px;align-items:center}
+.h3ms-pk .pk-tab{background:transparent;border:none;color:#9da0a8;font-size:13px;font-weight:600;padding:6px 12px;border-radius:8px;cursor:pointer}
+.h3ms-pk .pk-tab:hover{color:#e6e6e8;background:#2c2d33}
+.h3ms-pk .pk-tab.on{background:#35373c;color:#fff}
+.h3ms-pk .pk-up{display:inline-flex;align-items:center;gap:6px;background:#f2f2f3;color:#141416;border:none;border-radius:9px;padding:6px 13px;font-size:13px;font-weight:600;cursor:pointer}
+.h3ms-pk .pk-up:hover{background:#fff}
+.h3ms-pk .pk-up:disabled{opacity:.6;cursor:wait}
+.h3ms-pk .pk-bar{display:flex;align-items:center;gap:6px;padding:0 14px 10px}
+.h3ms-pk .pk-search{flex:1;display:flex;align-items:center;gap:6px;background:#1c1d21;border:1px solid #35373e;border-radius:8px;padding:5px 10px;min-width:0}
+.h3ms-pk .pk-search:focus-within{border-color:#5a8f6f}
+.h3ms-pk .pk-search input{flex:1;min-width:0;background:transparent;border:none;color:#eee;outline:none;font-size:13px}
+.h3ms-pk .pk-search .clr{background:transparent;border:none;color:#8b8e98;cursor:pointer;font-size:13px;padding:0 2px}
+.h3ms-pk .pk-ibtn{background:#2c2d33;border:1px solid #3b3d45;color:#d2d4da;border-radius:8px;height:31px;min-width:31px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:12px}
+.h3ms-pk .pk-ibtn:hover{background:#363840;color:#fff}
+.h3ms-pk .pk-vgrp{display:inline-flex;background:#1c1d21;border:1px solid #35373e;border-radius:8px;padding:2px;gap:2px}
+.h3ms-pk .pk-vbtn{background:transparent;border:none;color:#8b8e98;border-radius:6px;width:27px;height:25px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px}
+.h3ms-pk .pk-vbtn.on{background:#35373c;color:#fff}
+.h3ms-pk .pk-body{flex:1;min-height:220px;overflow:auto;padding:2px 14px 14px}
+.h3ms-pk .pk-empty{padding:48px 16px;text-align:center;color:#8b8e98;font-size:13px}
+.h3ms-pk .pk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:10px}
+.h3ms-pk .pk-card{position:relative;border-radius:10px;padding:5px;border:1px solid transparent;cursor:pointer;display:flex;flex-direction:column}
+.h3ms-pk .pk-card:hover{background:#2d2f36}
+.h3ms-pk .pk-card.sel{background:#353740;border-color:#9ca0ab}
+.h3ms-pk .pk-thumb{position:relative;width:100%;aspect-ratio:1/1;border-radius:8px;background:#141518;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.h3ms-pk .pk-thumb img,.h3ms-pk .pk-thumb video{width:100%;height:100%;object-fit:cover;display:block}
+.h3ms-pk .pk-chk{position:absolute;left:6px;top:6px;width:20px;height:20px;border-radius:50%;background:rgba(255,255,255,.94);color:#141518;font-weight:700;font-size:12px;display:none;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.45)}
+.h3ms-pk .pk-card.sel .pk-chk,.h3ms-pk .pk-row.sel .pk-chk{display:flex}
+.h3ms-pk .pk-src{position:absolute;right:5px;top:5px;font-size:10px;padding:1px 5px;border-radius:5px;background:rgba(16,22,28,.8);color:#8fd;border:1px solid rgba(143,221,255,.25)}
+.h3ms-pk .pk-zoom{position:absolute;right:5px;bottom:5px;font-size:12px;padding:1px 5px;border-radius:5px;background:rgba(0,0,0,.68);color:#eee;border:none;cursor:zoom-in;opacity:0}
+.h3ms-pk .pk-card:hover .pk-zoom,.h3ms-pk .pk-row:hover .pk-zoom{opacity:1}
+.h3ms-pk .pk-name{margin-top:6px;font-size:12px;color:#e6e6e8;text-align:center;line-height:1.3;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.h3ms-pk .pk-meta{margin-top:2px;font-size:11px;color:#8b8e98;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3ms-pk .pk-list{display:flex;flex-direction:column;gap:4px}
+.h3ms-pk .pk-row{position:relative;display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;border:1px solid transparent;cursor:pointer}
+.h3ms-pk .pk-row:hover{background:#2d2f36}
+.h3ms-pk .pk-row.sel{background:#353740;border-color:#9ca0ab}
+.h3ms-pk .pk-rthumb{position:relative;width:44px;height:44px;border-radius:6px;background:#141518;overflow:hidden;flex:0 0 44px;display:flex;align-items:center;justify-content:center}
+.h3ms-pk .pk-rthumb img,.h3ms-pk .pk-rthumb video{width:100%;height:100%;object-fit:cover}
+.h3ms-pk .pk-rinfo{flex:1;min-width:0}
+.h3ms-pk .pk-rname{font-size:13px;color:#e6e6e8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3ms-pk .pk-rmeta{font-size:11px;color:#8b8e98;display:flex;gap:8px;align-items:center;margin-top:2px}
+.h3ms-pk .pk-play{background:#32353d;border:1px solid #484c56;color:#eee;border-radius:6px;padding:3px 9px;cursor:pointer;font-size:12px}
+.h3ms-pk .pk-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-top:1px solid #35373e;background:#1e1f24}
+.h3ms-pk .pk-finfo{font-size:12px;color:#9da0a8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.h3ms-pk .pk-facts{display:flex;gap:8px}
+.h3ms-pk .pk-btn{background:#2c2d33;border:1px solid #444750;color:#ddd;border-radius:7px;padding:5px 14px;cursor:pointer;font-size:12px}
+.h3ms-pk .pk-btn.pri{background:#3d6b4f;border-color:#4fa36a;color:#fff;font-weight:600}
+.h3ms-pk .pk-btn.pri:disabled{opacity:.45;cursor:not-allowed}
+.h3ms-pk .pk-drop{position:absolute;inset:8px;border:2px dashed #6ad;border-radius:10px;background:rgba(24,30,38,.88);display:none;align-items:center;justify-content:center;font-size:15px;font-weight:600;color:#bfe;z-index:5;pointer-events:none}
+.h3ms-pk .dlg.dragging .pk-drop{display:flex}
  .h3ms .ve{border:1px solid #6a5a8a;border-radius:6px;margin-bottom:8px;background:#222}
 .h3ms .ve>summary{cursor:pointer;padding:7px 10px;font-weight:600;background:#2f2a3a;border-radius:6px;list-style:none;display:flex;gap:8px;align-items:center}
 .h3ms .ve>summary::before{content:"▸";color:#a9b}
@@ -569,31 +630,502 @@ export function el(tag, props = {}, children = []) {
         if (k === "class") e.className = v;
         else if (k === "text") e.textContent = v;
         else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-        else if (v !== undefined && v !== null) e.setAttribute(k, v);
+        else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
     }
     for (const c of [].concat(children)) if (c) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
     return e;
 }
 
+export function parseMediaRef(rel) {
+    let raw = String(rel || "").replace(/\\/g, "/").trim();
+    let type = "input";
+    const m = /^(.*?)\s+\[(input|output)\]$/i.exec(raw);
+    if (m) {
+        raw = m[1].trim();
+        type = m[2].toLowerCase();
+    }
+    raw = raw.replace(/^\/+/, "");
+    const i = raw.lastIndexOf("/");
+    return i < 0
+        ? { path: raw, subfolder: "", filename: raw, type }
+        : { path: raw, subfolder: raw.slice(0, i), filename: raw.slice(i + 1), type };
+}
 export function splitPath(rel) {
-    const i = rel.lastIndexOf("/");
-    return i < 0 ? { subfolder: "", filename: rel } : { subfolder: rel.slice(0, i), filename: rel.slice(i + 1) };
+    const { subfolder, filename, type, path } = parseMediaRef(rel);
+    return { subfolder, filename, type, path };
 }
 export function viewUrl(rel) {
-    const { subfolder, filename } = splitPath(rel);
-    const p = new URLSearchParams({ filename, type: "input" });
+    const { subfolder, filename, type } = parseMediaRef(rel);
+    const p = new URLSearchParams({ filename, type });
     if (subfolder) p.set("subfolder", subfolder);
     return api.apiURL(`/view?${p.toString()}`);
 }
 export async function uploadFile(file) {
     const body = new FormData();
-    body.append("image", file);
-    body.append("type", "input");
-    body.append("overwrite", "false");
-    const resp = await api.fetchApi("/upload/image", { method: "POST", body });
-    if (resp.status !== 200) throw new Error(`上传失败：HTTP ${resp.status}`);
-    const j = await resp.json();
-    return (j.subfolder ? `${j.subfolder}/` : "") + j.name;
+    body.append("file", file);
+    const resp = await api.fetchApi("/h3/upload", { method: "POST", body });
+    if (resp.status !== 404) {
+        const j = await resp.json().catch(() => null);
+        if (resp.ok && j?.ok && j.value) return j.value;
+        throw new Error(j?.error || `上传失败：HTTP ${resp.status}`);
+    }
+    const fb = new FormData();
+    fb.append("image", file);
+    fb.append("type", "input");
+    fb.append("overwrite", "false");
+    const r2 = await api.fetchApi("/upload/image", { method: "POST", body: fb });
+    if (r2.status !== 200) throw new Error(`上传失败：HTTP ${r2.status}`);
+    const j2 = await r2.json();
+    return (j2.subfolder ? `${j2.subfolder}/` : "") + j2.name;
+}
+
+const _pkPrefs = { source: "all", sort: "newest", view: "grid" };
+function fmtDurSec(s) {
+    if (!Number.isFinite(s) || s <= 0) return "";
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return m > 0 ? `${m}:${String(sec).padStart(2, "0")}` : `${s.toFixed(1)}s`;
+}
+function fmtBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+/** 官方 Nodes 2.0 风格素材库弹窗（全部 / 已导入 / 已生成 + 去重上传），支持 img / vid / aud，单选或最多 maxCount 个多选。 */
+export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, current = "", title = "" } = {}) {
+    injectCss();
+    const K = KINDS[kind] || KINDS.img;
+    const maxSel = multiple ? Math.max(1, Number(maxCount) || 1) : 1;
+    const curRef = current ? String(current).trim() : "";
+    let allItems = [];
+    let loading = true;
+    let errText = "";
+    let statusMsg = "";
+    let query = "";
+    let source = _pkPrefs.source;
+    let sortMode = _pkPrefs.sort;
+    let viewMode = _pkPrefs.view;
+    let selected = [];
+    let playingAudio = null;
+    let playingBtn = null;
+
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (vals) => {
+            if (done) return;
+            done = true;
+            document.removeEventListener("keydown", onKey, true);
+            if (playingAudio) {
+                try { playingAudio.pause(); } catch (_) {}
+                playingAudio = null;
+            }
+            overlay.remove();
+            resolve(vals);
+        };
+
+        const overlay = el("div", { class: "h3ms-pk" });
+        const dlg = el("div", { class: "dlg" });
+        const dropHint = el("div", { class: "pk-drop", text: `松开即可上传${K.cn}（自动去重）` });
+
+        // ---- 顶栏：全部 / 已导入 / 已生成 + 上传
+        const tabBtns = {};
+        const tabsBox = el("div", { class: "pk-tabs" });
+        for (const [key, label] of [["all", "全部"], ["input", "已导入"], ["output", "已生成"]]) {
+            const b = el("button", {
+                class: "pk-tab" + (source === key ? " on" : ""),
+                text: label,
+                onclick: () => {
+                    source = key;
+                    _pkPrefs.source = key;
+                    Object.entries(tabBtns).forEach(([k2, el2]) => el2.classList.toggle("on", k2 === source));
+                    renderList();
+                },
+            });
+            tabBtns[key] = b;
+            tabsBox.appendChild(b);
+        }
+
+        const fileInp = el("input", { type: "file", accept: K.accept, style: "display:none" });
+        if (multiple) fileInp.setAttribute("multiple", "multiple");
+        const upIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        upIcon.setAttribute("width", "15");
+        upIcon.setAttribute("height", "15");
+        upIcon.setAttribute("viewBox", "0 0 24 24");
+        upIcon.setAttribute("fill", "none");
+        upIcon.setAttribute("stroke", "currentColor");
+        upIcon.setAttribute("stroke-width", "2");
+        upIcon.innerHTML = '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6m-2.5-3.5L12 11l2.5 2.5"/>';
+        const upBtn = el("button", { class: "pk-up", title: "从电脑上传（内容相同自动复用已有文件，不重复占用空间）", onclick: () => fileInp.click() }, [
+            upIcon,
+            el("span", { text: "上传" }),
+        ]);
+
+        const handleUploadFiles = async (fileList) => {
+            const files = [...(fileList || [])];
+            if (!files.length) return;
+            upBtn.disabled = true;
+            const added = [];
+            let reusedCount = 0;
+            try {
+                for (const f of files) {
+                    try {
+                        const res = await (async () => {
+                            const body = new FormData();
+                            body.append("file", f);
+                            const resp = await api.fetchApi("/h3/upload", { method: "POST", body });
+                            if (resp.status !== 404) {
+                                const j = await resp.json().catch(() => null);
+                                if (resp.ok && j?.ok && j.value) return { value: j.value, reused: !!j.reused };
+                                throw new Error(j?.error || `上传失败：HTTP ${resp.status}`);
+                            }
+                            return { value: await uploadFile(f), reused: false };
+                        })();
+                        added.push(res.value);
+                        if (res.reused) reusedCount++;
+                    } catch (err) {
+                        alert(`${f.name}：${err.message}`);
+                    }
+                }
+            } finally {
+                upBtn.disabled = false;
+            }
+            if (!added.length) return;
+            if (!multiple) {
+                finish([added[0]]);
+                return;
+            }
+            if (!selected.length) {
+                finish(added.slice(0, maxSel));
+                return;
+            }
+            for (const v of added) {
+                if (!selected.includes(v) && selected.length < maxSel) selected.push(v);
+            }
+            statusMsg = reusedCount ? `已复用 ${reusedCount} 个已有相同文件` : `已上传 ${added.length} 个文件`;
+            await fetchMedia();
+        };
+        fileInp.addEventListener("change", () => {
+            const files = [...(fileInp.files || [])];
+            fileInp.value = "";
+            handleUploadFiles(files);
+        });
+
+        // ---- 工具栏：搜索 + 排序 + 刷新 + 视图切换
+        const searchInp = el("input", { type: "text", placeholder: "搜索 ..." });
+        const clrBtn = el("button", { class: "clr", text: "✕", title: "清空搜索", style: "display:none", onclick: () => {
+            query = "";
+            searchInp.value = "";
+            clrBtn.style.display = "none";
+            renderList();
+            searchInp.focus();
+        } });
+        searchInp.addEventListener("input", () => {
+            query = searchInp.value.trim().toLowerCase();
+            clrBtn.style.display = query ? "" : "none";
+            renderList();
+        });
+        const sortTitle = () => (sortMode === "newest" ? "排序：最新优先（点击切换）" : sortMode === "oldest" ? "排序：最早优先（点击切换）" : "排序：按文件名（点击切换）");
+        const sortIcon = () => (sortMode === "newest" ? "↓↑" : sortMode === "oldest" ? "↑↓" : "AZ");
+        const sortBtn = el("button", { class: "pk-ibtn", text: sortIcon(), title: sortTitle(), onclick: () => {
+            sortMode = sortMode === "newest" ? "name" : sortMode === "name" ? "oldest" : "newest";
+            _pkPrefs.sort = sortMode;
+            sortBtn.textContent = sortIcon();
+            sortBtn.title = sortTitle();
+            renderList();
+        } });
+        const refBtn = el("button", { class: "pk-ibtn", text: "↻", title: "刷新素材列表", onclick: () => fetchMedia() });
+        const listBtn = el("button", { class: "pk-vbtn" + (viewMode === "list" ? " on" : ""), text: "☰", title: "列表视图" });
+        const gridBtn = el("button", { class: "pk-vbtn" + (viewMode === "grid" ? " on" : ""), text: "⊞", title: "网格视图" });
+        const setView = (vm) => {
+            viewMode = vm;
+            _pkPrefs.view = vm;
+            listBtn.classList.toggle("on", vm === "list");
+            gridBtn.classList.toggle("on", vm === "grid");
+            renderList();
+        };
+        listBtn.addEventListener("click", () => setView("list"));
+        gridBtn.addEventListener("click", () => setView("grid"));
+
+        const bodyBox = el("div", { class: "pk-body" });
+        const footInfo = el("div", { class: "pk-finfo" });
+        const okBtn = el("button", { class: "pk-btn pri", text: "确认添加", onclick: () => { if (selected.length) finish([...selected]); } });
+        const cancelBtn = el("button", { class: "pk-btn", text: "取消", onclick: () => finish(null) });
+        const footBox = el("div", { class: "pk-foot" }, [
+            footInfo,
+            el("div", { class: "pk-facts" }, [cancelBtn, multiple ? okBtn : null]),
+        ]);
+
+        const updateFoot = (shownCount) => {
+            if (multiple) {
+                footInfo.textContent = statusMsg || `共 ${shownCount} 个可用 · 已选 ${selected.length}/${maxSel}（点击勾选，双击直接添加）`;
+                okBtn.disabled = selected.length === 0;
+                okBtn.textContent = selected.length ? `确认添加 (${selected.length})` : "确认添加";
+            } else {
+                footInfo.textContent = statusMsg || (title ? `${title} · 共 ${shownCount} 个可用（点击即选中，可直接拖入文件上传）` : `共 ${shownCount} 个可用（点击即选中）`);
+            }
+        };
+
+        const filteredItems = () => {
+            let arr = allItems.filter((it) => {
+                if (source !== "all" && it.source !== source) return false;
+                if (query) {
+                    const hay = `${it.name} ${it.rel}`.toLowerCase();
+                    if (!hay.includes(query)) return false;
+                }
+                return true;
+            });
+            arr = arr.slice();
+            if (sortMode === "oldest") arr.sort((a, b) => a.mtime - b.mtime || a.name.localeCompare(b.name));
+            else if (sortMode === "name") arr.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+            else arr.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
+            return arr;
+        };
+
+        const toggleAudio = (it, btn) => {
+            if (playingAudio && playingBtn === btn) {
+                playingAudio.pause();
+                playingAudio = null;
+                btn.textContent = "▶";
+                playingBtn = null;
+                return;
+            }
+            if (playingAudio) {
+                try { playingAudio.pause(); } catch (_) {}
+                if (playingBtn) playingBtn.textContent = "▶";
+            }
+            const a = new Audio(viewUrl(it.value));
+            playingAudio = a;
+            playingBtn = btn;
+            btn.textContent = "⏹";
+            a.addEventListener("ended", () => {
+                if (playingBtn === btn) btn.textContent = "▶";
+                if (playingAudio === a) { playingAudio = null; playingBtn = null; }
+            });
+            a.play().catch(() => { btn.textContent = "▶"; });
+        };
+
+        const isSel = (it) => (multiple ? selected.includes(it.value) : curRef && it.value === curRef);
+        const onItemClick = (it, itemEl) => {
+            if (!multiple) {
+                finish([it.value]);
+                return;
+            }
+            const idx = selected.indexOf(it.value);
+            if (idx >= 0) selected.splice(idx, 1);
+            else {
+                if (selected.length >= maxSel) {
+                    statusMsg = `最多选择 ${maxSel} 个`;
+                    updateFoot(filteredItems().length);
+                    return;
+                }
+                selected.push(it.value);
+            }
+            statusMsg = "";
+            if (itemEl) itemEl.classList.toggle("sel", selected.includes(it.value));
+            updateFoot(filteredItems().length);
+        };
+
+        const renderThumb = (it, metaEl, isRow) => {
+            const url = viewUrl(it.value);
+            if (kind === "img") {
+                const img = el("img", { src: url, alt: it.name, loading: "lazy" });
+                img.addEventListener("load", () => {
+                    if (!it.w && img.naturalWidth) {
+                        it.w = img.naturalWidth;
+                        it.h = img.naturalHeight;
+                        if (metaEl) metaEl.textContent = isRow ? `${it.w} × ${it.h}` : `${it.w} × ${it.h}`;
+                    }
+                });
+                return img;
+            }
+            if (kind === "vid") {
+                const v = el("video", { src: `${url}#t=0.1`, muted: "muted", preload: "metadata" });
+                v.addEventListener("loadedmetadata", () => {
+                    const parts = [];
+                    if (v.videoWidth && v.videoHeight) parts.push(`${v.videoWidth}×${v.videoHeight}`);
+                    const ds = fmtDurSec(v.duration);
+                    if (ds) parts.push(ds);
+                    it._meta = parts.join(" · ");
+                    if (metaEl && it._meta) metaEl.textContent = it._meta;
+                });
+                return v;
+            }
+            return el("span", { text: "🎵", style: isRow ? "font-size:20px" : "font-size:32px" });
+        };
+
+        const renderList = () => {
+            bodyBox.textContent = "";
+            if (loading) {
+                bodyBox.appendChild(el("div", { class: "pk-empty", text: "加载素材中…" }));
+                updateFoot(0);
+                return;
+            }
+            if (errText) {
+                bodyBox.appendChild(el("div", { class: "pk-empty", text: `加载失败：${errText}` }));
+                updateFoot(0);
+                return;
+            }
+            const items = filteredItems();
+            updateFoot(items.length);
+            if (!items.length) {
+                bodyBox.appendChild(el("div", { class: "pk-empty", text: query ? "没有匹配的素材，试试清空搜索或点右上角「上传」。" : "当前分类下还没有素材，点右上角「上传」或拖入文件即可导入。" }));
+                return;
+            }
+            if (viewMode === "list") {
+                const list = el("div", { class: "pk-list" });
+                for (const it of items) {
+                    const metaText = it.w && it.h ? `${it.w} × ${it.h}` : it._meta || fmtBytes(it.size);
+                    const metaSpan = el("span", { text: metaText });
+                    const row = el("div", {
+                        class: "pk-row" + (isSel(it) ? " sel" : ""),
+                        title: `${it.rel}（${it.source === "output" ? "已生成" : "已导入"}）`,
+                        onclick: () => onItemClick(it, row),
+                    });
+                    if (multiple) row.addEventListener("dblclick", () => finish([it.value]));
+                    const rt = el("div", { class: "pk-rthumb" }, [renderThumb(it, metaSpan, true)]);
+                    const info = el("div", { class: "pk-rinfo" }, [
+                        el("div", { class: "pk-rname", text: it.subfolder ? `${it.subfolder}/${it.name}` : it.name }),
+                        el("div", { class: "pk-rmeta" }, [
+                            el("span", { text: it.source === "output" ? "已生成" : "已导入", style: it.source === "output" ? "color:#8fd" : "color:#9ab" }),
+                            metaSpan,
+                        ]),
+                    ]);
+                    row.append(rt, info);
+                    if (kind === "aud") {
+                        const pb = el("button", { class: "pk-play", text: "▶", title: "试听", onclick: (e) => { e.stopPropagation(); toggleAudio(it, pb); } });
+                        row.appendChild(pb);
+                    }
+                    row.appendChild(el("button", {
+                        class: "pk-zoom",
+                        style: "position:static;opacity:1",
+                        text: "🔍",
+                        title: "放大预览",
+                        onclick: (e) => { e.stopPropagation(); openViewer(kind, viewUrl(it.value), it.name); },
+                    }));
+                    list.appendChild(row);
+                }
+                bodyBox.appendChild(list);
+                return;
+            }
+            const grid = el("div", { class: "pk-grid" });
+            for (const it of items) {
+                const metaText = it.w && it.h ? `${it.w} × ${it.h}` : it._meta || fmtBytes(it.size);
+                const metaEl = el("div", { class: "pk-meta", text: metaText });
+                const thumbChildren = [
+                    renderThumb(it, metaEl, false),
+                    el("span", { class: "pk-chk", text: "✓" }),
+                    it.source === "output" ? el("span", { class: "pk-src", text: "已生成" }) : null,
+                ];
+                if (kind === "aud") {
+                    const pb = el("button", {
+                        class: "pk-play",
+                        text: "▶",
+                        title: "试听",
+                        style: "position:absolute;left:5px;bottom:5px",
+                        onclick: (e) => { e.stopPropagation(); toggleAudio(it, pb); },
+                    });
+                    thumbChildren.push(pb);
+                }
+                thumbChildren.push(el("button", {
+                    class: "pk-zoom",
+                    text: "🔍",
+                    title: "放大预览",
+                    onclick: (e) => { e.stopPropagation(); openViewer(kind, viewUrl(it.value), it.name); },
+                }));
+                const cardEl = el("div", {
+                    class: "pk-card" + (isSel(it) ? " sel" : ""),
+                    title: `${it.rel}（${it.source === "output" ? "已生成" : "已导入"}）`,
+                    onclick: () => onItemClick(it, cardEl),
+                }, [
+                    el("div", { class: "pk-thumb" }, thumbChildren),
+                    el("div", { class: "pk-name", text: it.name }),
+                    metaEl,
+                ]);
+                if (multiple) cardEl.addEventListener("dblclick", () => finish([it.value]));
+                grid.appendChild(cardEl);
+            }
+            bodyBox.appendChild(grid);
+        };
+
+        const fetchMedia = async () => {
+            loading = true;
+            errText = "";
+            renderList();
+            try {
+                const r = await api.fetchApi(`/h3/media?kind=${encodeURIComponent(kind)}`);
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                const j = await r.json();
+                if (!j?.ok) throw new Error(j?.error || "未知错误");
+                allItems = Array.isArray(j.items) ? j.items : [];
+            } catch (err) {
+                errText = err?.message || String(err);
+            } finally {
+                loading = false;
+                renderList();
+            }
+        };
+
+        // ---- 拖拽本地文件直接上传
+        let dragDepth = 0;
+        dlg.addEventListener("dragenter", (e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepth++;
+            dlg.classList.add("dragging");
+        });
+        dlg.addEventListener("dragover", (e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+        });
+        dlg.addEventListener("dragleave", () => {
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (!dragDepth) dlg.classList.remove("dragging");
+        });
+        dlg.addEventListener("drop", (e) => {
+            e.preventDefault();
+            dragDepth = 0;
+            dlg.classList.remove("dragging");
+            if (e.dataTransfer?.files?.length) handleUploadFiles(e.dataTransfer.files);
+        });
+
+        const onKey = (e) => {
+            if (e.key === "Escape") {
+                if (document.querySelector(".h3ms-lb")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                finish(null);
+            }
+        };
+        document.addEventListener("keydown", onKey, true);
+        overlay.addEventListener("mousedown", (e) => {
+            if (e.target === overlay) finish(null);
+        });
+        overlay.addEventListener("wheel", (e) => e.stopPropagation());
+        overlay.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+        dlg.append(
+            dropHint,
+            el("div", { class: "pk-top" }, [tabsBox, upBtn, fileInp]),
+            el("div", { class: "pk-bar" }, [
+                el("div", { class: "pk-search" }, [
+                    el("span", { text: "🔍", style: "opacity:.65;font-size:12px" }),
+                    searchInp,
+                    clrBtn,
+                ]),
+                sortBtn,
+                refBtn,
+                el("div", { class: "pk-vgrp" }, [listBtn, gridBtn]),
+            ]),
+            bodyBox,
+            footBox,
+        );
+        overlay.appendChild(dlg);
+        document.body.appendChild(overlay);
+        fetchMedia();
+        setTimeout(() => searchInp.focus(), 0);
+    });
 }
 
 /* ----------------------------------------------------------------- 输出口按需增减 */
@@ -609,18 +1141,25 @@ function syncOutputs(node, state, mode) {
         touched = true;
     }
     while (node.outputs.length < want) {
-        const d = OUT_LAYOUT[node.outputs.length];
-        node.addOutput(d.name, d.type);
+        const idx = node.outputs.length;
+        node.addOutput(outputName(idx, mode), outputType(idx, mode));
         touched = true;
     }
     for (let i = 0; i < node.outputs.length; i++) {
         const nm = outputName(i, mode);
+        const tp = outputType(i, mode);
         const o = node.outputs[i];
         // 新版前端显示名的优先级：label > localized_name > name，三个都要改
         if (o.name !== nm || o.label !== nm || (o.localized_name !== undefined && o.localized_name !== nm)) {
             o.name = nm;
             o.label = nm;
             if (o.localized_name !== undefined) o.localized_name = nm;
+            touched = true;
+        }
+        if (o.type !== tp) {
+            o.type = tp;
+            delete o.color_on;
+            delete o.color_off;
             touched = true;
         }
     }
@@ -799,8 +1338,9 @@ function buildEditor(node, dataWidget, modeWidget) {
         return ta;
     };
 
-    /** 一张素材卡片：大缩略图 + 编号 + 文件名 + @ / × */
-    const card = (k, item, label, onAt, onRemove) => {
+    /** 一张素材卡片：大缩略图 + 编号 + 文件名 + @ / 换 / × */
+    const card = (k, item, label, onAt, onRemove, onReplace) => {
+        const meta = splitPath(item.file);
         const url = viewUrl(item.file);
         let thumb;
         if (k === "img") thumb = el("img", { src: url, alt: "" });
@@ -817,10 +1357,15 @@ function buildEditor(node, dataWidget, modeWidget) {
                 }),
             );
         }
+        if (onReplace) acts.appendChild(el("button", { text: "换", title: "从素材库或上传替换", onclick: onReplace }));
         if (onRemove) acts.appendChild(el("button", { class: "danger", text: "×", title: "移除", onclick: onRemove }));
         return el("div", { class: "card" + (onRemove ? "" : " ro"), title: item.file }, [
-            el("div", { class: "thumb", title: "点击放大预览", onclick: () => openViewer(k, url, splitPath(item.file).filename) }, [thumb, el("span", { class: "no", text: label })]),
-            el("div", { class: "nm", text: splitPath(item.file).filename }),
+            el("div", { class: "thumb", title: "点击放大预览", onclick: () => openViewer(k, url, meta.filename) }, [
+                thumb,
+                el("span", { class: "no", text: label }),
+                meta.type === "output" ? el("span", { class: "srcb", text: "已生成" }) : null,
+            ]),
+            el("div", { class: "nm", text: meta.filename }),
             acts,
         ]);
     };
@@ -847,49 +1392,41 @@ function buildEditor(node, dataWidget, modeWidget) {
                                   changed(true);
                               }
                             : null,
+                        editable
+                            ? async () => {
+                                  const picked = await openMediaPicker({ kind: k, multiple: false, current: item.file, title: `替换${K.cn}` });
+                                  if (picked && picked[0]) {
+                                      list[i] = { file: picked[0] };
+                                      changed(true);
+                                  }
+                              }
+                            : null,
                     ),
                 );
             });
-            if (editable) {
-                const input = el("input", { type: "file", accept: K.accept, style: "display:none", multiple: "multiple" });
-                input.addEventListener("change", async () => {
-                    for (const f of input.files) {
-                        try {
-                            list.push({ file: await uploadFile(f) });
-                        } catch (err) {
-                            alert(`${f.name}：${err.message}`);
-                        }
-                    }
-                    input.value = "";
-                    changed(true);
-                });
+            if (editable && list.length < K.max) {
                 cards.appendChild(
-                    el("button", { class: "addbtn" + (list.length ? " big" : ""), text: `＋ 添加${K.cn}`, onclick: () => input.click() }),
+                    el("button", {
+                        class: "addbtn" + (list.length ? " big" : ""),
+                        text: `＋ 添加${K.cn}`,
+                        onclick: async () => {
+                            const picked = await openMediaPicker({
+                                kind: k,
+                                multiple: true,
+                                maxCount: Math.max(1, K.max - list.length),
+                                title: `${scope === "c" ? "全局" : "本段"}添加${K.cn}`,
+                            });
+                            if (picked && picked.length) {
+                                for (const rel of picked) if (list.length < K.max) list.push({ file: rel });
+                                changed(true);
+                            }
+                        },
+                    }),
                 );
-                cards.appendChild(input);
             }
             wrap.appendChild(el("div", { class: "kind" }, [el("div", { class: "kt", text: `${K.cn}（最多 ${K.max}）` }), cards]));
         }
         return wrap;
-    };
-
-    /** 选文件并上传，返回 [{file}...]（max 限制张数） */
-    const pickImages = (multiple, onDone) => {
-        const input = el("input", { type: "file", accept: "image/*", style: "display:none" });
-        if (multiple) input.setAttribute("multiple", "multiple");
-        input.addEventListener("change", async () => {
-            const out = [];
-            for (const f of input.files) {
-                try {
-                    out.push({ file: await uploadFile(f) });
-                } catch (err) {
-                    alert(`${f.name}：${err.message}`);
-                }
-            }
-            input.value = "";
-            if (out.length) onDone(out);
-        });
-        return input;
     };
 
     /** 单张图（首帧 / 尾帧） */
@@ -901,15 +1438,26 @@ function buildEditor(node, dataWidget, modeWidget) {
                 card("img", item, title, null, () => {
                     holder[key] = null;
                     changed(true);
+                }, async () => {
+                    const picked = await openMediaPicker({ kind: "img", multiple: false, current: item.file, title: `更换${title}` });
+                    if (picked && picked[0]) {
+                        holder[key] = { file: picked[0] };
+                        changed(true);
+                    }
                 }),
             );
         } else {
-            const input = pickImages(false, (list) => {
-                holder[key] = list[0];
-                changed(true);
-            });
-            cards.appendChild(el("button", { class: "addbtn big", text: `＋ 添加${title}`, onclick: () => input.click() }));
-            cards.appendChild(input);
+            cards.appendChild(el("button", {
+                class: "addbtn big",
+                text: `＋ 添加${title}`,
+                onclick: async () => {
+                    const picked = await openMediaPicker({ kind: "img", multiple: false, title: `选择${title}` });
+                    if (picked && picked[0]) {
+                        holder[key] = { file: picked[0] };
+                        changed(true);
+                    }
+                },
+            }));
         }
         return el("div", { class: "kind" }, [el("div", { class: "kt", text: hint ? `${title}（${hint}）` : title }), cards]);
     };
@@ -922,18 +1470,34 @@ function buildEditor(node, dataWidget, modeWidget) {
                 card("img", item, `引导${i + 1}`, null, () => {
                     seg.guides.splice(i, 1);
                     changed(true);
+                }, async () => {
+                    const picked = await openMediaPicker({ kind: "img", multiple: false, current: item.file, title: `替换引导${i + 1}` });
+                    if (picked && picked[0]) {
+                        seg.guides[i] = { file: picked[0] };
+                        changed(true);
+                    }
                 }),
             );
         });
         if (seg.guides.length < GUIDE_MAX) {
-            const input = pickImages(true, (list) => {
-                for (const it of list) if (seg.guides.length < GUIDE_MAX) seg.guides.push(it);
-                changed(true);
-            });
             cards.appendChild(
-                el("button", { class: "addbtn" + (seg.guides.length ? " big" : ""), text: "＋ 添加引导图片", onclick: () => input.click() }),
+                el("button", {
+                    class: "addbtn" + (seg.guides.length ? " big" : ""),
+                    text: "＋ 添加引导图片",
+                    onclick: async () => {
+                        const picked = await openMediaPicker({
+                            kind: "img",
+                            multiple: true,
+                            maxCount: GUIDE_MAX - seg.guides.length,
+                            title: "添加引导图片",
+                        });
+                        if (picked && picked.length) {
+                            for (const rel of picked) if (seg.guides.length < GUIDE_MAX) seg.guides.push({ file: rel });
+                            changed(true);
+                        }
+                    },
+                }),
             );
-            cards.appendChild(input);
         }
         return el("div", { class: "kind" }, [
             el("div", { class: "kt", text: `引导图片（最多 ${GUIDE_MAX}；输出口「引导图片N」，接官方「添加引导」）` }),
@@ -1072,28 +1636,23 @@ function buildEditor(node, dataWidget, modeWidget) {
     const veSection = () => {
         const v = state.video, ve = state.ve;
         const kids = [];
-        const pickVideo = el("input", { type: "file", accept: "video/*", style: "display:none" });
-        pickVideo.addEventListener("change", async () => {
-            const f = pickVideo.files[0];
-            pickVideo.value = "";
-            if (!f) return;
-            if (state.cuts.length && !confirm("更换源视频会重置所有分割点，继续吗？")) return;
-            try {
-                const rel = await uploadFile(f);
-                state.video = { file: rel, start: 0, end: 0, duration: 0 };
-                state.cuts = [];
-                state.segments.length = 1;
-                active = 0;
-                changed(true);
-            } catch (err) {
-                alert(`${f.name}：${err.message}`);
-            }
-        });
         kids.push(
             el("div", { class: "bar" }, [
-                el("button", { class: "addbtn", text: v.file ? "更换源视频" : "＋ 上传源视频", onclick: () => pickVideo.click() }),
-                pickVideo,
-                el("span", { class: "hint", text: v.file ? `${splitPath(v.file).filename}　${v.duration ? "时长 " + fmtT(v.duration) : "读取中…"}` : "先上传要换人的视频" }),
+                el("button", {
+                    class: "addbtn",
+                    text: v.file ? "更换源视频" : "＋ 选择 / 上传源视频",
+                    onclick: async () => {
+                        if (state.cuts.length && !confirm("更换源视频会重置所有分割点，继续吗？")) return;
+                        const picked = await openMediaPicker({ kind: "vid", multiple: false, current: v.file, title: "选择源视频" });
+                        if (!picked || !picked[0]) return;
+                        state.video = { file: picked[0], start: 0, end: 0, duration: 0 };
+                        state.cuts = [];
+                        state.segments.length = 1;
+                        active = 0;
+                        changed(true);
+                    },
+                }),
+                el("span", { class: "hint", text: v.file ? `${splitPath(v.file).filename}　${v.duration ? "时长 " + fmtT(v.duration) : "读取中…"}` : "先选择或上传要换人的视频" }),
             ]),
         );
         if (!v.file) return kids;
@@ -1171,26 +1730,22 @@ function buildEditor(node, dataWidget, modeWidget) {
                 selField("音频", VE_AUDIO, () => ve.audio, (x) => (ve.audio = x)),
             ]),
         );
-        kids.push(el("div", { class: "hint", text: "音频：静音（默认）/ 保留原音频（成片声音取自源视频）/ 模型生成（需把音频 VAE 接到「H3 视频联合解码」）。" }));
+        kids.push(el("div", { class: "hint", text: "音频：静音（默认）/ 保留原音频（成片声音取自源视频）/ 模型生成（成片声音取自解码音频，由「H3 视频合并」合成）。" }));
 
         // ---- 遮罩
         kids.push(el("div", { class: "sec", text: "遮罩（白色 = 要换掉的人/物）" }));
-        const pickMask = el("input", { type: "file", accept: "video/*", style: "display:none" });
-        pickMask.addEventListener("change", async () => {
-            const f = pickMask.files[0];
-            pickMask.value = "";
-            if (!f) return;
-            try {
-                ve.mask_file = await uploadFile(f);
-                changed(true);
-            } catch (err) {
-                alert(`${f.name}：${err.message}`);
-            }
-        });
         kids.push(
             el("div", { class: "bar" }, [
-                el("button", { text: "上传已有遮罩视频", onclick: () => pickMask.click() }),
-                pickMask,
+                el("button", {
+                    text: "选择 / 上传遮罩视频",
+                    onclick: async () => {
+                        const picked = await openMediaPicker({ kind: "vid", multiple: false, current: ve.mask_file, title: "选择遮罩视频" });
+                        if (picked && picked[0]) {
+                            ve.mask_file = picked[0];
+                            changed(true);
+                        }
+                    },
+                }),
                 ve.mask_file ? el("button", { class: "danger", text: "清除遮罩", onclick: () => { ve.mask_file = ""; changed(true); } }) : null,
                 el("span", { class: "hint", text: ve.mask_file ? `当前遮罩：${ve.mask_file}` : "没有遮罩：「遮罩」口输出空，需要自己接遮罩" }),
             ]),
@@ -1465,6 +2020,13 @@ const veOutNames = (maxImg) => {
     out.push("引导");
     return out;
 };
+const veOutType = (nm) => (
+    nm === "音频" ? "AUDIO"
+    : nm === "提示词" ? "STRING"
+    : nm === "长度" ? "INT"
+    : nm === "引导" ? "H3_GUIDES"
+    : "IMAGE"
+);
 const MAX_TRACKS = 9;
 
 const VE_CSS = `
@@ -1501,6 +2063,9 @@ const VE_CSS = `
 .h3ve .clip .rh.l{left:0}
 .h3ve .clip .rh.r{right:0;transform:scaleX(-1)}
 .h3ve .glane{height:30px;margin-top:4px;background-color:#1c1c1c;border-radius:4px;cursor:crosshair}
+.h3ve .glane .ghint{position:absolute;inset:0;display:flex;align-items:center;padding:0 10px;font-size:11px;color:#888;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3ve .glane.drag,.h3ve .ilane.drag{outline:2px dashed #6ad;outline-offset:-2px;background-color:#22303a}
+.h3ve .glane .gban{position:absolute;top:0;bottom:0;background:repeating-linear-gradient(-45deg,rgba(230,140,50,.26) 0 4px,rgba(230,140,50,.07) 4px 8px);border-right:1px dashed rgba(240,165,70,.65);pointer-events:auto;z-index:1}
 .h3ve .gmark{position:absolute;top:2px;bottom:2px;width:22px;margin-left:-11px;border-radius:5px;background:#6a5420;border:1px solid #e0b24a;cursor:ew-resize;z-index:3;display:flex;align-items:center;justify-content:center;color:#ffd24a;font-size:14px;line-height:1;user-select:none}
 .h3ve .gmark.on{background:#e0b24a;color:#000;outline:2px solid #fff}
 .h3ve .gmark.empty{background:transparent}
@@ -1511,6 +2076,7 @@ const VE_CSS = `
 .h3ve .tool button.tgl.on{background:#3d6b4f!important;color:#fff!important}
 .h3ve .gmark::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:#ffd24a;pointer-events:none;opacity:.6}
 .h3ve .gbox{margin-top:8px;border:1px solid #6a5a2a;border-radius:6px;padding:8px;background:#242018}
+.h3ve .gbox .gwarn{color:#f0b860;font-size:12px;padding:3px 6px;background:rgba(230,140,50,.12);border:1px solid rgba(230,140,50,.32);border-radius:5px;margin-top:4px}
 .h3ve .gbox .chips{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}
 .h3ve .gbox .chip{padding:2px 8px!important;border:1px solid #6a5a2a!important;background:#2c271a!important;color:#dcb!important;border-radius:12px!important;font-size:12px}
 .h3ve .gbox .chip.on{background:#e0b24a!important;color:#000!important}
@@ -1555,7 +2121,7 @@ const VE_CSS = `
 let veCssDone = false;
 
 function buildVideoEditEditor(node, dataWidget, D) {
-    const { app, el, viewUrl, uploadFile, splitPath, openViewer, hashText, vePlan, veJoins, veTotalFrames, JOINS, VE_FPS, injectCss } = D;
+    const { app, el, viewUrl, uploadFile, splitPath, openViewer, openMediaPicker, findActivePrefixWidget, hashText, vePlan, veJoins, veTotalFrames, JOINS, VE_FPS, injectCss } = D;
     injectCss();
     if (!veCssDone) {
         veCssDone = true;
@@ -1741,25 +2307,34 @@ function buildVideoEditEditor(node, dataWidget, D) {
         const oldLast = node.outputs[oldIdx];
         if (oldLast && oldLast.name === "引导" && want - 1 !== oldIdx && Array.isArray(oldLast.links) && oldLast.links.length) {
             try {
+                const g = node.graph || app.graph;
                 moved = oldLast.links.map((id) => {
-                    const l = app.graph?.links?.[id];
-                    const tn = l ? app.graph.getNodeById(l.target_id) : null;
+                    const l = g?.links?.get ? g.links.get(id) : g?.links?.[id];
+                    const tn = l ? g?.getNodeById?.(l.target_id) : null;
                     return tn ? { node: tn, slot: l.target_slot } : null;
                 }).filter(Boolean);
-                node.disconnectOutput?.(oldIdx);
+                if (moved.length) node.disconnectOutput?.(oldIdx);
             } catch (_) { moved = null; }
         }
         while (node.outputs.length > want) { node.removeOutput(node.outputs.length - 1); touched = true; }
         while (node.outputs.length < want) {
-            node.addOutput(names[node.outputs.length], "*");
+            const nm = names[node.outputs.length];
+            node.addOutput(nm, veOutType(nm));
             touched = true;
         }
         for (let i = 0; i < node.outputs.length; i++) {
             const nm = names[i];
+            const tp = veOutType(nm);
             const o = node.outputs[i];
             if (o.name !== nm || o.label !== nm || (o.localized_name !== undefined && o.localized_name !== nm)) {
                 o.name = nm; o.label = nm;
                 if (o.localized_name !== undefined) o.localized_name = nm;
+                touched = true;
+            }
+            if (o.type !== tp) {
+                o.type = tp;
+                delete o.color_on;
+                delete o.color_off;
                 touched = true;
             }
         }
@@ -1769,23 +2344,18 @@ function buildVideoEditEditor(node, dataWidget, D) {
         if (touched) app.graph?.setDirtyCanvas?.(true, true);
     };
 
-    /** 重叠帧数不在本节点设置：读工作流里「H3 潜空间前缀复制」节点的「重叠帧数」（没有就 22）。和后端 h3t_overlap 同一规则。 */
+    /** 重叠帧数不在本节点设置：读工作流里「H3 潜空间前缀复制」节点（含启用子图及其暴露代理控件）的「重叠帧数」（没有就 22）。和后端 h3t_overlap 同一规则。 */
     const graphHead = () => {
         try {
-            for (const n of liveNodes(PREFIX_NODE)) {
-                const v = getW(n, "重叠帧数")?.value;
-                if (Number.isInteger(v) && v > 0) return snapHead(v);
-            }
+            const v = findActivePrefixWidget("重叠帧数", (x) => Number.isInteger(x) && x > 0);
+            if (v != null) return snapHead(v);
         } catch (_) {}
         return 22;
     };
-    /** 衔接方式以「H3 潜空间前缀复制」节点上的下拉框为准（和后端 h3t_prefix_join 同一规则）；工作流里没有这个节点才用本节点的「段间衔接」 */
+    /** 衔接方式以「H3 潜空间前缀复制」节点（含启用子图及其暴露代理控件）上的下拉框为准（和后端 h3t_prefix_join 同一规则）；工作流里没有这个节点才用「硬切」 */
     const graphJoin = () => {
         try {
-            for (const n of liveNodes(PREFIX_NODE)) {
-                const v = getW(n, "衔接方式")?.value;
-                if (JOIN_OPTIONS.includes(v)) return v;
-            }
+            return findActivePrefixWidget("衔接方式", (x) => JOIN_OPTIONS.includes(x));
         } catch (_) {}
         return null;
     };
@@ -1795,12 +2365,12 @@ function buildVideoEditEditor(node, dataWidget, D) {
         st.ve.join = gj || "硬切"; // 没有前缀复制节点：没有衔接方式可选，每段独立
         st.ve.head = graphHead();
     };
-    // 前缀复制节点的「重叠帧数」改了，时间轴规划要跟着变：每秒看一次
+    // 前缀复制节点的「重叠帧数」或「衔接方式」改了，时间轴规划要跟着变：每秒看一次
     const headTimer = setInterval(() => {
         try {
             if (node.graph === null) { clearInterval(headTimer); return; }
             if (getW(node, MODE_WIDGET)?.value !== MODE_VE) return;
-            if (graphHead() !== st.ve.head || (graphJoin() && graphJoin() !== st.ve.join)) commit();
+            if (graphHead() !== st.ve.head || (graphJoin() || "硬切") !== st.ve.join) commit();
         } catch (_) {}
     }, 1000);
     const save = () => {
@@ -1829,6 +2399,20 @@ function buildVideoEditEditor(node, dataWidget, D) {
         const total = veTotalFrames(st);
         if (f < 0 || f >= total) return null;
         return p.plan.find((e) => e.story_start <= f && f < e.story_end) || null;
+    };
+    let guideGuardNote = "";
+    const safeHeadGap = (e) => (e && e.index > 0 && (e.head || 0) > 0 ? Math.min(12, Math.max(0, (e.delivered || 0) - 5)) : 0);
+    const clampGuideFrame = (rawF) => {
+        const tf = totalT() > 0 ? veTotalFrames(st) : 0;
+        let f = Math.max(0, Math.round(Number(rawF) || 0));
+        if (tf > 0) f = Math.min(f, tf - 1);
+        const e = guideSeg(f);
+        const gap = safeHeadGap(e);
+        if (e && gap > 0 && f < e.story_start + gap) {
+            const safeF = Math.min(tf > 0 ? tf - 1 : e.story_start + gap, e.story_start + gap);
+            return { f: safeF, clamped: safeF !== f, seg: e, gap };
+        }
+        return { f, clamped: false, seg: e, gap };
     };
     const fp = (i) => hashText(JSON.stringify([st.segments[i]?.images, st.segments[i]?.prompt, veJoins(st)[i], veJoins(st)[i] === "硬切" ? 0 : snapHead(st.ve.head), st.video.file, st.cuts,
         Number(mpVal()), i === st.segments.length - 1 ? "last" : "",
@@ -1860,8 +2444,26 @@ function buildVideoEditEditor(node, dataWidget, D) {
         derive();
         snapCuts();
         const tf = totalT() > 0 ? veTotalFrames(st) : 0;
-        if (tf > 0) for (const g of st.gpoints) g.f = Math.min(Math.max(0, g.f), tf - 1);
-        st.gpoints.sort((a, b) => a.f - b.f);
+        if (tf > 0) {
+            let anyClamped = false;
+            for (const gp of st.gpoints) {
+                const c = clampGuideFrame(gp.f);
+                if (c.clamped) anyClamped = true;
+                gp.f = c.f;
+            }
+            st.gpoints.sort((a, b) => a.f - b.f);
+            const usedF = new Set();
+            for (const gp of st.gpoints) {
+                while (usedF.has(gp.f) && gp.f + 1 < tf) {
+                    const nxt = clampGuideFrame(gp.f + 1).f;
+                    gp.f = nxt > gp.f ? nxt : gp.f + 1;
+                }
+                usedF.add(gp.f);
+            }
+            if (anyClamped) guideGuardNote = "🛡 防呆已生效：第 2 段起开头前 12 帧（0.5 秒）紧贴上一段锁定画面易闪烁，引导点已自动推到安全起点（17 帧黄金位）。";
+        } else {
+            st.gpoints.sort((a, b) => a.f - b.f);
+        }
         if (gsel && !st.gpoints.includes(gsel)) gsel = null;
         const snap = snapNow();
         if (!restoring && lastSnap !== null && snap !== lastSnap) {
@@ -1967,18 +2569,8 @@ function buildVideoEditEditor(node, dataWidget, D) {
         commit();
     };
 
-    const pickFile = (accept, onFile) => {
-        const input = el("input", { type: "file", accept, style: "display:none" });
-        input.addEventListener("change", async () => {
-            const f = input.files[0];
-            input.value = "";
-            if (f) await onFile(f);
-        });
-        return input;
-    };
-    const addImage = async (trackIdx, file) => {
-        let rel;
-        try { rel = await uploadFile(file); } catch (err) { return alert(`${file.name}：${err.message}`); }
+    const addImageRel = (trackIdx, rel) => {
+        if (!rel) return;
         const tr = st.vtracks[trackIdx];
         const free = (i) => !tr.some((c) => c.a <= i && i <= c.b);
         let seg = free(active) ? active : -1;
@@ -1992,22 +2584,35 @@ function buildVideoEditEditor(node, dataWidget, D) {
     const curFrame = () => (videoEl ? Math.max(0, Math.floor(videoEl.currentTime * VE_FPS + 1e-3)) : 0);
     const frameTime = (f) => (f + 0.5) / VE_FPS; // 定位到帧的中间，避免浮点误差落到前一帧
     const totalFrames = () => (totalT() > 0 ? veTotalFrames(st) : 0);
-    const addGuidePoint = async (file, frameOverride) => {
+    const addGuidePointRel = (rel, frameOverride) => {
+        if (!rel) return;
         if (st.gpoints.length >= MAX_GUIDE) return alert(`最多 ${MAX_GUIDE} 个引导点。`);
-        if (frameOverride !== undefined && st.gpoints.some((g) => g.f === frameOverride)) return alert(`第 ${frameOverride} 帧已经有引导点了，可以选中它再「换图」。`);
-        let rel;
-        try { rel = await uploadFile(file); } catch (err) { return alert(`${file.name}：${err.message}`); }
         const p = curPlan();
-        let f = frameOverride !== undefined ? frameOverride : (videoEl ? curFrame() : (p && !p.error && p.plan[active] ? p.plan[active].story_start : 0));
+        let rawF = frameOverride !== undefined ? frameOverride : (videoEl ? curFrame() : (p && !p.error && p.plan[active] ? p.plan[active].story_start : 0));
+        const cg = clampGuideFrame(rawF);
+        let f = cg.f;
         const tf = totalFrames();
         if (tf > 0) f = Math.min(f, tf - 1);
-        while (st.gpoints.some((g) => g.f === f) && f < (tf || 1e9) - 1) f++;
+        while (st.gpoints.some((g) => g.f === f) && f < (tf || 1e9) - 1) {
+            const nxt = clampGuideFrame(f + 1).f;
+            f = nxt > f ? nxt : f + 1;
+        }
+        while (st.gpoints.some((g) => g.f === f) && f > 0) {
+            const prv = clampGuideFrame(f - 1).f;
+            if (prv >= f) break;
+            f = prv;
+        }
+        if (st.gpoints.some((g) => g.f === f)) return alert(`第 ${f} 帧已经有引导点了，可以选中它再「换图」。`);
+        guideGuardNote = cg.clamped && cg.seg
+            ? `🛡 防呆：第 ${cg.seg.index + 1} 段开头前 ${cg.gap} 帧为接缝过渡禁区，已自动放入安全起点第 ${f} 帧（段内第 ${f - cg.seg.story_start + (cg.seg.head || 0)} 帧）。`
+            : "";
         const g = { file: rel, f };
         st.gpoints.push(g);
         gsel = g;
         commit();
         if (videoEl) seekTo(frameTime(g.f));
         updateCompare();
+        try { guideBox.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); } catch (_) {}
     };
     /** 双击引导点：对比画面（左边原视频这一帧、右边引导图）开/关；再双击同一个点就关 */
     const toggleCompare = (g) => {
@@ -2026,17 +2631,19 @@ function buildVideoEditEditor(node, dataWidget, D) {
     /** 改引导点的帧号：只更新数据，重画时间轴和引导区（拖动时不卡）；seek=true 时视频跟着定位 */
     const setPointFrame = (g, f, seek) => {
         if (!g) return;
-        const tf = totalFrames();
-        g.f = tf > 0 ? Math.min(Math.max(0, Math.round(f)), tf - 1) : Math.max(0, Math.round(f));
+        const c = clampGuideFrame(f);
+        g.f = c.f;
+        guideGuardNote = c.clamped && c.seg
+            ? `🛡 防呆：第 ${c.seg.index + 1} 段开头前 ${c.gap} 帧（0.5 秒）为接缝过渡禁区，最早可放在第 ${c.f} 帧（段内第 ${c.f - c.seg.story_start + (c.seg.head || 0)} 帧）。`
+            : "";
         save();
         renderTimeline(true);
         renderGuideBox();
         if (seek && videoEl) seekTo(frameTime(g.f));
         updateCompare();
     };
-    const setPointImage = async (g, file) => {
-        let rel;
-        try { rel = await uploadFile(file); } catch (err) { return alert(`${file.name}：${err.message}`); }
+    const setPointImageRel = (g, rel) => {
+        if (!rel) return;
         g.file = rel;
         commit();
         updateCompare();
@@ -2091,26 +2698,27 @@ function buildVideoEditEditor(node, dataWidget, D) {
     const renderTop = () => {
         topBox.textContent = "";
         const v = st.video;
-        const pick = pickFile("video/*", async (f) => {
-            if ((st.cuts.length || st.vtracks.some((t) => t.length)) && v.file && !confirm("更换源视频会重置所有分割点，继续吗？图片轨上的图片会保留。")) return;
-            try {
-                const rel = await uploadFile(f);
-                st.video = { file: rel, start: 0, end: 0, duration: 0 };
-                st.cuts = [];
-                st.segments = [st.segments[0] || mkSeg()];
-                mapClips(() => [0, 0]);
-                active = 0;
-                videoFile = "";
-                save();
-                renderTop();
-                renderTimeline();
-                renderPanel();
-            } catch (err) { alert(`${f.name}：${err.message}`); }
-        });
         topBox.appendChild(el("div", { class: "vtop" }, [
-            el("button", { class: "addbtn", text: v.file ? "更换视频" : "＋ 上传视频", onclick: () => pick.click() }),
-            pick,
-            el("span", { class: "nm", text: v.file ? `${splitPath(v.file).filename}${v.duration ? "　时长 " + fmtT(v.duration) : "　读取中…"}` : "先上传要换人的视频" }),
+            el("button", {
+                class: "addbtn",
+                text: v.file ? "更换视频" : "＋ 选择 / 上传视频",
+                onclick: async () => {
+                    if ((st.cuts.length || st.vtracks.some((t) => t.length)) && v.file && !confirm("更换源视频会重置所有分割点，继续吗？图片轨上的图片会保留。")) return;
+                    const picked = await openMediaPicker({ kind: "vid", multiple: false, current: v.file, title: "选择源视频" });
+                    if (!picked || !picked[0]) return;
+                    st.video = { file: picked[0], start: 0, end: 0, duration: 0 };
+                    st.cuts = [];
+                    st.segments = [st.segments[0] || mkSeg()];
+                    mapClips(() => [0, 0]);
+                    active = 0;
+                    videoFile = "";
+                    save();
+                    renderTop();
+                    renderTimeline();
+                    renderPanel();
+                },
+            }),
+            el("span", { class: "nm", text: v.file ? `${splitPath(v.file).filename}${v.duration ? "　时长 " + fmtT(v.duration) : "　读取中…"}` : "先选择或上传要换人的视频" }),
         ]));
         if (!v.file) { videoEl = null; videoFile = ""; return; }
         if (!videoEl || videoFile !== v.file) {
@@ -2429,13 +3037,41 @@ function buildVideoEditEditor(node, dataWidget, D) {
             vlane.appendChild(h);
         }
 
+        const bindImgDrop = (targetEl, onDropImg) => {
+            targetEl.addEventListener("dragover", (e) => {
+                if (!e.dataTransfer?.types?.includes("Files")) return;
+                e.preventDefault();
+                targetEl.classList.add("drag");
+            });
+            targetEl.addEventListener("dragleave", () => targetEl.classList.remove("drag"));
+            targetEl.addEventListener("drop", async (e) => {
+                targetEl.classList.remove("drag");
+                const files = [...(e.dataTransfer?.files || [])].filter((f) => !f.type || f.type.startsWith("image/"));
+                if (!files.length) return;
+                e.preventDefault();
+                e.stopPropagation();
+                try {
+                    const rel = await uploadFile(files[0]);
+                    if (rel) onDropImg(rel, e);
+                } catch (err) {
+                    alert(`${files[0].name}：${err?.message || err}`);
+                }
+            });
+        };
+
         // 图片轨
         st.vtracks.forEach((track, ti) => {
-            const addBtn = el("button", { text: "＋", title: "给这条轨道添加一张图片（放在选中的那一段，再拖动边缘拉长）" });
-            const input = pickFile("image/*", (f) => addImage(ti, f));
-            addBtn.addEventListener("click", () => input.click());
-            const lab = el("span", {}, [addBtn, input]);
+            const addBtn = el("button", {
+                text: "＋",
+                title: "给这条轨道添加一张图片（放在选中的那一段，再拖动边缘拉长）",
+                onclick: async () => {
+                    const picked = await openMediaPicker({ kind: "img", multiple: false, title: `图片${ti + 1} · 选择参考图` });
+                    if (picked && picked[0]) addImageRel(ti, picked[0]);
+                },
+            });
+            const lab = el("span", {}, [addBtn]);
             const lane = mkRow(`图片${ti + 1}`, "ilane", lab);
+            bindImgDrop(lane, (rel) => addImageRel(ti, rel));
             for (let i = 1; i < n; i++) lane.appendChild(Object.assign(el("div", { class: "gap" }), { style: `left:${pct(bd[i])}` }));
             if (st.vtracks.length > 1 && !track.length) {
                 lab.appendChild(el("button", { class: "danger", text: "×", title: "删除这条空轨道", onclick: () => { st.vtracks.splice(ti, 1); commit(); } }));
@@ -2524,7 +3160,32 @@ function buildVideoEditEditor(node, dataWidget, D) {
             });
         });
         // 引导：一条轨道，上面可以有多个引导点（一个点 = 一张图 = 一帧）；拖动点左右移动
-        const gl = mkRow("引导", "glane", null);
+        const gAddBtn = el("button", {
+            text: "＋",
+            title: "从素材库或上传选一张图，插入到当前播放位置（只做引导，不当参考图）",
+            disabled: st.gpoints.length >= MAX_GUIDE ? "disabled" : undefined,
+            onclick: async () => {
+                const picked = await openMediaPicker({ kind: "img", multiple: false, title: "添加引导点图片" });
+                if (picked && picked[0]) addGuidePointRel(picked[0]);
+            },
+        });
+        const gl = mkRow("引导", "glane", el("span", {}, [gAddBtn]));
+        if (!st.gpoints.length) {
+            gl.appendChild(el("div", { class: "ghint", text: "点左侧 ＋、双击此轨道位置，或拖入图片添加引导点" }));
+        }
+        bindImgDrop(gl, (rel, ev) => {
+            const rawF = frameAt(ev.clientX, gl.getBoundingClientRect());
+            addGuidePointRel(rel, rawF);
+        });
+        for (const pe of (pl?.plan || [])) {
+            const gap = safeHeadGap(pe);
+            if (gap > 0) {
+                gl.appendChild(Object.assign(el("div", {
+                    class: "gban",
+                    title: `第 ${pe.index + 1} 段开头前 ${gap} 帧（0.5 秒）接缝禁区：紧贴上一段锁定画面，放引导图易闪烁，拖入会自动吸附到第 ${pe.story_start + gap} 帧`,
+                }), { style: `left:${(pe.story_start / TF) * 100}%;width:${(gap / TF) * 100}%` }));
+            }
+        }
         for (let i = 1; i < n; i++) gl.appendChild(Object.assign(el("div", { class: "gap" }), { style: `left:${pct(bd[i])}` }));
         const cutFrames = bd.slice(1, -1).map((t) => Math.round(t * VE_FPS)); // 每条分割线 = 下一段的第一帧
         const SNAP_PX = 8;
@@ -2562,11 +3223,11 @@ function buildVideoEditEditor(node, dataWidget, D) {
                 const pickFrame = (clientX) => {
                     const x = clientX - r0.left;
                     let f = Math.floor((x / r0.width) * TF);
-                    for (const c of cutFrames) { // 靠近分割线（8 像素内）：按鼠标在线的哪一侧，吸到左边段的末帧或右边段的首帧
+                    for (const c of cutFrames) { // 靠近分割线（8 像素内）：左侧吸到上一段末帧，右侧吸到安全起点（非硬切段避开前 12 帧禁区）
                         const xc = (c / TF) * r0.width;
-                        if (Math.abs(x - xc) <= SNAP_PX) { f = x < xc ? c - 1 : c; break; }
+                        if (Math.abs(x - xc) <= SNAP_PX) { f = x < xc ? c - 1 : clampGuideFrame(c).f; break; }
                     }
-                    return Math.max(0, Math.min(TF - 1, f));
+                    return clampGuideFrame(Math.max(0, Math.min(TF - 1, f))).f;
                 };
                 const move = (e) => {
                     const f = pickFrame(e.clientX);
@@ -2588,7 +3249,15 @@ function buildVideoEditEditor(node, dataWidget, D) {
             });
             gl.appendChild(mk);
         });
-        gl.addEventListener("mousedown", (ev) => { if (ev.target === gl && ev.button === 0) startScrub(ev, gl); });
+        gl.addEventListener("mousedown", (ev) => { if (!ev.target.closest(".gmark") && ev.button === 0) startScrub(ev, gl); });
+        gl.addEventListener("dblclick", async (ev) => {
+            if (ev.target.closest(".gmark") || ev.button !== 0) return;
+            if (st.gpoints.length >= MAX_GUIDE) return alert(`最多 ${MAX_GUIDE} 个引导点。`);
+            const rawF = frameAt(ev.clientX, gl.getBoundingClientRect());
+            if (videoEl) { if (!videoEl.paused) videoEl.pause(); seekTo(frameTime(rawF)); }
+            const picked = await openMediaPicker({ kind: "img", multiple: false, title: `第 ${rawF} 帧 · 选择引导点图片` });
+            if (picked && picked[0]) addGuidePointRel(picked[0], rawF);
+        });
         // 播放头：盖在所有轨道上
         const overlay = el("div", { class: "row", style: "position:absolute;left:0;right:0;top:4px;bottom:4px;pointer-events:none" }, [
             el("div", { style: "flex:0 0 74px" }),
@@ -2725,13 +3394,24 @@ function buildVideoEditEditor(node, dataWidget, D) {
         if (!st.video.file) return;
         const box = el("div", { class: "gbox" });
         const total = totalFrames();
-        const addInp = pickFile("image/*", (f) => addGuidePoint(f));
         box.appendChild(el("div", { class: "bar" }, [
             el("b", { text: "引导" }),
-            el("button", { text: "＋ 添加引导点", title: "选一张图，插到当前播放位置那一帧（只做引导，不当参考图）", disabled: st.gpoints.length >= MAX_GUIDE ? "disabled" : undefined, onclick: () => addInp.click() }), addInp,
-            el("span", { class: "hint", text: "一个点 = 一张图 = 一帧。右边最后一个输出口「引导」接「H3 批量添加引导」。" }),
+            el("button", {
+                text: "＋ 添加引导点",
+                title: "从素材库或上传选一张图，插到当前播放位置那一帧（只做引导，不当参考图）",
+                disabled: st.gpoints.length >= MAX_GUIDE ? "disabled" : undefined,
+                onclick: async () => {
+                    const picked = await openMediaPicker({ kind: "img", multiple: false, title: "添加引导点图片" });
+                    if (picked && picked[0]) addGuidePointRel(picked[0]);
+                },
+            }),
+            el("span", { class: "hint", text: "一个点 = 一张图 = 一帧。第 1 段可放首帧；第 2 段起自动避开开头 12 帧接缝禁区。右边最后「引导」口接「H3 批量添加引导」。" }),
         ]));
-        if (!st.gpoints.length) { guideBox.appendChild(box); return; }
+        if (!st.gpoints.length) {
+            if (guideGuardNote) box.appendChild(el("div", { class: "gwarn", text: guideGuardNote }));
+            guideBox.appendChild(box);
+            return;
+        }
         const chips = el("div", { class: "chips" });
         st.gpoints.forEach((g, i) => chips.appendChild(el("button", {
             class: "chip" + (g === gsel ? " on" : ""), text: `${i + 1} · 第${g.f}帧`,
@@ -2744,7 +3424,7 @@ function buildVideoEditEditor(node, dataWidget, D) {
             const num = el("input", { type: "number", min: "0", max: String(Math.max(0, total - 1)), value: String(g.f), title: "整条视频里的第几帧（从 0 数，24 fps）" });
             num.addEventListener("change", () => setPointFrame(g, parseInt(num.value, 10) || 0, true));
             const e = guideSeg(g.f);
-            const pickImg = pickFile("image/*", (f) => setPointImage(g, f));
+            const gap = safeHeadGap(e);
             box.appendChild(el("div", { class: "gc" }, [
                 el("span", { text: "第" }), num, el("span", { text: "帧" }),
                 el("button", { text: "◀", title: "上一帧", onclick: () => setPointFrame(g, g.f - 1, true) }),
@@ -2753,9 +3433,21 @@ function buildVideoEditEditor(node, dataWidget, D) {
             ]));
             box.appendChild(el("div", { class: "gc" }, [
                 el("span", { text: g.file ? `图片：${splitPath(g.file).filename}` : "还没有图片" }),
-                el("button", { text: g.file ? "换图" : "选择图片", onclick: () => pickImg.click() }), pickImg,
+                el("button", {
+                    text: g.file ? "换图" : "选择图片",
+                    onclick: async () => {
+                        const picked = await openMediaPicker({ kind: "img", multiple: false, current: g.file, title: "选择引导图" });
+                        if (picked && picked[0]) setPointImageRel(g, picked[0]);
+                    },
+                }),
                 el("button", { class: "danger", text: "删除", onclick: () => { st.gpoints.splice(st.gpoints.indexOf(g), 1); gsel = null; commit(); updateCompare(); } }),
             ]));
+            if (guideGuardNote || (e && gap > 0 && g.f === e.story_start + gap)) {
+                box.appendChild(el("div", {
+                    class: "gwarn",
+                    text: guideGuardNote || `🛡 防呆提示：第 ${e.index + 1} 段开头前 ${gap} 帧（0.5 秒）为接缝过渡禁区，当前停在本段最早安全起点（段内第 ${g.f - e.story_start + (e.head || 0)} 帧，17 帧黄金位）。`,
+                }));
+            }
         }
         guideBox.appendChild(box);
     }
@@ -2821,7 +3513,7 @@ function buildVideoEditEditor(node, dataWidget, D) {
     const onKey = (e) => {
         if (!root.isConnected) { window.removeEventListener("keydown", onKey, true); return; }
         if (e.altKey || !(hover || root.contains(document.activeElement))) return;
-        if (document.querySelector(".h3ms-lb")) return; // 放大预览开着：键盘归预览
+        if (document.querySelector(".h3ms-lb, .h3ms-pk")) return; // 放大预览或素材弹窗开着：键盘归弹窗
         const t = e.target, tag = t && t.tagName;
         const typing = tag === "TEXTAREA" || tag === "SELECT" || !!(t && t.isContentEditable)
             || (tag === "INPUT" && !["range", "checkbox", "radio", "button", "file"].includes(t.type));
@@ -2949,7 +3641,7 @@ function hideWidget(w) {
 }
 
 function veDeps() {
-    return { app, el, viewUrl, uploadFile, splitPath, openViewer, hashText, vePlan, veJoins, veTotalFrames, JOINS, VE_AUDIO, VE_FPS, injectCss };
+    return { app, el, viewUrl, uploadFile, splitPath, openViewer, openMediaPicker, findActivePrefixWidget, hashText, vePlan, veJoins, veTotalFrames, JOINS, VE_AUDIO, VE_FPS, injectCss };
 }
 
 const EDGE_WIDGET = "参考视频最大边长";
@@ -3107,6 +3799,7 @@ function hasNodePreview(node) {
         const out = outStore?.getNodeOutputs?.(node);
         if (out && ((Array.isArray(out.images) && out.images.length) || (Array.isArray(out.audio) && out.audio.length))) return true;
         if (Array.isArray(node.imgs) && node.imgs.length) return true;
+        if (node.videoContainer || node.widgets?.some((w) => w?.name === "video-preview")) return true;
         const el = document.querySelector(`[data-node-id="${node.id}"] .video-preview, [data-node-id="${node.id}"] [data-testid="node-media-preview"]`);
         return !!el;
     } catch (_) {
@@ -3146,7 +3839,7 @@ function installApiForce() {
                     if (targets.length) {
                         console.log("[H3 多段输入] 点运行时由最底层接管，开始跑全部段。");
                         doRunAll(targets, async () => data, null, null);
-                        queueMicrotask(clearVirtualRunJobs);
+                        setTimeout(clearVirtualRunJobs, 0);
                         return Promise.resolve({ prompt_id: "h3-runall", number: 0, node_errors: {} });
                     }
                 }
@@ -3245,7 +3938,7 @@ function healWidgets(node, oldFile) {
 }
 
 const liveNodes = (type) => ((app.rootGraph ?? app.graph)?._nodes || []).filter((n) => n.type === type && n.mode !== 2 && n.mode !== 4);
-const getW = (node, name) => node?.widgets?.find((w) => w.name === name);
+const getW = (node, name) => node?.widgets?.find((w) => w && (w.name === name || w.label === name));
 function setW(node, name, value) {
     const w = getW(node, name);
     if (!w) return false;
@@ -3254,13 +3947,36 @@ function setW(node, name, value) {
     return true;
 }
 
+/** 递归查找启用的「H3 潜空间前缀复制」节点（含启用子图），优先读取子图外层暴露的代理控件实时值 */
+function findActivePrefixWidget(widgetName, isValid) {
+    const visited = new Set();
+    const walk = (graph, outers) => {
+        const nodes = graph?._nodes;
+        if (!Array.isArray(nodes)) return null;
+        for (const n of nodes) {
+            if (!n || n.mode === 2 || n.mode === 4) continue;
+            if (n.type === PREFIX_NODE) {
+                for (const holder of [...outers, n]) {
+                    const w = getW(holder, widgetName);
+                    if (w && (!isValid || isValid(w.value))) return w.value;
+                }
+            }
+            const sg = n.subgraph;
+            if (sg && !visited.has(sg)) {
+                visited.add(sg);
+                const hit = walk(sg, [...outers, n]);
+                if (hit !== null && hit !== undefined) return hit;
+            }
+        }
+        return null;
+    };
+    return walk(app.rootGraph ?? app.graph, []);
+}
+
 /** 工作流里「H3 潜空间前缀复制」节点上选的衔接方式（没有这个节点返回 null） */
 function graphPrefixJoin() {
     try {
-        for (const n of liveNodes(PREFIX_NODE)) {
-            const v = getW(n, "衔接方式")?.value;
-            if (JOIN_OPTIONS.includes(v)) return v;
-        }
+        return findActivePrefixWidget("衔接方式", (v) => JOIN_OPTIONS.includes(v));
     } catch (_) {}
     return null;
 }
@@ -3318,6 +4034,97 @@ async function dropPending(ids) {
     }
 }
 
+// 通过 executionId（兼容顶层与子图路径 a:b）找到画布节点并触发输出更新与刷新
+function findNodeByExecutionId(graph, execId) {
+    if (!graph || !execId) return null;
+    const raw = String(execId);
+    const direct = graph.getNodeById?.(raw) ?? graph._nodes_by_id?.[raw] ?? null;
+    if (direct) return direct;
+    if (!raw.includes(":")) return null;
+    let g = graph;
+    const parts = raw.split(":");
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const node = g?.getNodeById?.(part) ?? g?._nodes_by_id?.[part] ?? null;
+        if (!node) return null;
+        if (i === parts.length - 1) return node;
+        g = node.subgraph;
+    }
+    return null;
+}
+
+function applyNodeOutput(execId, output, merge, targetWf) {
+    if (!execId || !output) return;
+    const idStr = String(execId);
+    try {
+        const { outStore } = getComfyStores();
+        outStore?.setNodeOutputsByExecutionId?.(idStr, output, { merge: !!merge });
+        const g = targetWf?.graph ?? app.rootGraph ?? app.graph;
+        const n = findNodeByExecutionId(g, idStr);
+        if (n) {
+            if (Array.isArray(output.images) && output.animated?.some?.(Boolean)) {
+                n.previewMediaType = "video";
+                n.hideOutputImages = false;
+            }
+            n.onExecuted?.(output);
+        }
+        app.graph?.setDirtyCanvas?.(true, true);
+    } catch (_) {}
+}
+
+function ensureJobRegistered(pid, targetWf, wfId, promptOutput) {
+    try {
+        const { execStore } = getComfyStores();
+        if (!execStore || !pid || !targetWf) return false;
+        if (!execStore.queuedJobs?.[pid]?.workflow) {
+            const now = performance.now();
+            try {
+                execStore.storeJob?.({
+                    id: pid, nodes: Object.keys(promptOutput || {}), promptOutput: promptOutput || {},
+                    startTime: now, submissionAcceptedAt: now, workflow: targetWf, mode: "canvas",
+                });
+            } catch (_) {
+                try { execStore.registerJobOwner?.(pid, targetWf); } catch (_) {}
+            }
+        }
+        if (targetWf.instanceId) {
+            try { execStore.ensureSessionWorkflowPath?.(pid, targetWf.path || "__h3_unsaved__", targetWf.instanceId); } catch (_) {}
+        }
+        if (wfId) {
+            try { execStore.registerJobWorkflowIdMapping?.(pid, wfId); } catch (_) {}
+        }
+        if (execStore.queuedJobs?.[pid]?.executionStartedAt !== undefined && execStore.activeJobId !== pid) {
+            try { execStore.focusJob?.(pid); } catch (_) {}
+        }
+        if (execStore.queuedJobs?.[pid]?.outputs) {
+            try { execStore.showJobOutputs?.(pid); } catch (_) {}
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function syncOutputsFromHistory(pid, targetWf) {
+    if (!pid) return;
+    try {
+        const resp = await api.fetchApi("/history/" + encodeURIComponent(pid));
+        if (!resp?.ok) return;
+        const hist = await resp.json();
+        const outs = hist?.[pid]?.outputs;
+        if (!outs || typeof outs !== "object") return;
+        const { outStore } = getComfyStores();
+        const g = targetWf?.graph ?? app.rootGraph ?? app.graph;
+        for (const [nid, out] of Object.entries(outs)) {
+            if (!out || (!out.images?.length && !out.animated?.length && !out.text?.length)) continue;
+            const existing = outStore?.getNodeOutputByExecutionId?.(String(nid));
+            const n = findNodeByExecutionId(g, String(nid));
+            const isVideoOut = Array.isArray(out.images) && (out.animated?.some?.(Boolean) || n?.type === MERGE_NODE);
+            if (!existing || isVideoOut) applyNodeOutput(nid, out, false, targetWf);
+        }
+    } catch (_) {}
+}
+
 // 盯着这个任务的各段：每段成功就记进度；任何一段出错/被停止，弹出明确提示（用后端提交时，后面没跑的段由后端删除）。
 function watchJob(job, ed) {
     const finish = () => {
@@ -3333,43 +4140,42 @@ function watchJob(job, ed) {
         return id == null ? job.ids.length > job.done : job.ids.includes(id);
     };
     const onStart = (ev) => {
-        if (job.over || !mine(ev)) return;
+        if (job.over) return;
+        if (job.pending) { job.earlyEvents?.push({ type: "start", ev }); return; }
+        if (!mine(ev)) return;
         const id = evPid(ev);
         if (!id) return;
-        try {
-            const { execStore } = getComfyStores();
-            if (execStore) {
-                if (job.workflow && !execStore.queuedJobs?.[id]?.workflow) execStore.registerJobOwner?.(id, job.workflow);
-                if (execStore.activeJobId !== id) execStore.focusJob?.(id);
-            }
-        } catch (_) {}
+        ensureJobRegistered(id, job.workflow, job.workflowId, job.promptOutput);
     };
     const onExec = (ev) => {
-        if (job.over || !mine(ev)) return;
+        if (job.over) return;
+        if (job.pending) { job.earlyEvents?.push({ type: "exec", ev }); return; }
+        if (!mine(ev)) return;
         const d = ev?.detail;
         if (!d?.output) return;
         const id = evPid(ev);
         const execId = String(d.display_node || d.node || "");
         if (!execId) return;
         try {
-            const { execStore, outStore, wfStore } = getComfyStores();
+            const { execStore, wfStore } = getComfyStores();
             const owned = id ? execStore?.rememberStampAndCheckOutputOwner?.(id, d.workflow_id) : false;
-            if (!owned && outStore) {
+            if (!owned) {
                 const wf = wfStore?.activeWorkflow;
-                if (!job.workflow || !wf || wf === job.workflow || (job.workflowId && (wf.activeState?.id ?? wf.initialState?.id) === job.workflowId)) {
-                    outStore.setNodeOutputsByExecutionId?.(execId, d.output, { merge: d.merge });
-                    const g = job.workflow?.graph ?? app.rootGraph ?? app.graph;
-                    const n = g?.getNodeById?.(execId) ?? g?._nodes_by_id?.[execId] ?? null;
-                    n?.onExecuted?.(d.output);
-                }
+                const sameWf = !job.workflow || !wf || wf === job.workflow
+                    || (wf.instanceId && wf.instanceId === job.workflow.instanceId)
+                    || (job.workflowId && (wf.activeState?.id ?? wf.initialState?.id) === job.workflowId);
+                if (sameWf) applyNodeOutput(execId, d.output, d.merge, job.workflow);
             }
         } catch (_) {}
     };
     const onOk = (ev) => {
-        if (job.over || !mine(ev)) return;
+        if (job.over) return;
+        if (job.pending) { job.earlyEvents?.push({ type: "ok", ev }); return; }
+        if (!mine(ev)) return;
         const id = evPid(ev);
         const seg = id != null ? job.segOf.get(id) : job.first + job.done;
         if (!seg) return;
+        if (id) syncOutputsFromHistory(id, job.workflow);
         job.done += 1;
         h3Log(job.task, `第 ${seg}/${job.total} 段运行完成`);
         try { ed.setProgress(seg, job.task); } catch (err) { console.error("[H3 多段输入] 记录进度失败：", err); }
@@ -3393,14 +4199,34 @@ function watchJob(job, ed) {
         h3Log(job.task, msg + reason.replace(/\n/g, " "), "error");
         try { alert(`[H3 多段输入] ${msg}${reason}\n\n任务编号：${job.task}，日志在 output/h3_logs/${job.task}.log`); } catch (_) {}
     };
-    const onErr = (ev) => stop(ev, "运行出错");
-    const onInt = (ev) => stop(ev, "被停止");
+    const onErr = (ev) => {
+        if (job.over) return;
+        if (job.pending) { job.earlyEvents?.push({ type: "err", ev }); return; }
+        stop(ev, "运行出错");
+    };
+    const onInt = (ev) => {
+        if (job.over) return;
+        if (job.pending) { job.earlyEvents?.push({ type: "int", ev }); return; }
+        stop(ev, "被停止");
+    };
     api.addEventListener("execution_start", onStart);
     api.addEventListener("executed", onExec);
     api.addEventListener("execution_success", onOk);
     api.addEventListener("execution_error", onErr);
     api.addEventListener("execution_interrupted", onInt);
-    return { finish };
+    const replay = () => {
+        const list = job.earlyEvents || [];
+        job.earlyEvents = [];
+        for (const item of list) {
+            if (job.over) break;
+            if (item.type === "start") onStart(item.ev);
+            else if (item.type === "exec") onExec(item.ev);
+            else if (item.type === "ok") onOk(item.ev);
+            else if (item.type === "err") onErr(item.ev);
+            else if (item.type === "int") onInt(item.ev);
+        }
+    };
+    return { finish, replay };
 }
 
 // 回退办法：后端接口不可用时，由界面把各段依次提交（不等上一段跑完）
@@ -3488,15 +4314,19 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
         runningAll = true;
         try {
             h3Log(task, `点击运行：任务 ${task}，第 ${start + 1}~${total} 段（共 ${total} 段）${start > 0 ? "（沿用上次的任务，前面的段已完成）" : ""}`);
-            const { execStore, wfStore } = getComfyStores();
+            const { wfStore } = getComfyStores();
             const targetWf = wfStore?.activeWorkflow ?? null;
             const wfId = targetWf?.activeState?.id ?? targetWf?.initialState?.id ?? undefined;
             let p = null;
             let res;
+            const job = { task, ids: [], segOf: new Map(), total, done: 0, first: start + 1, cur: 0, submissionDone: true, over: false, viaBackend: true, workflow: targetWf, workflowId: wfId, promptOutput: {}, pending: true, earlyEvents: [] };
+            const watcher = watchJob(job, ed);
+            ed.__h3msJob = job;
             try {
                 // 拿到要提交的内容：从官方 queuePrompt 截取（Get/Set 之类的虚拟节点也会处理好），或直接用已经拿到的
                 p = await getData();
                 if (!p?.output) throw new Error("没有截到要提交的内容");
+                job.promptOutput = p.output;
                 const body = {
                     output: p.output, workflow: p.workflow ?? p.extra_data?.extra_pnginfo?.workflow,
                     extra_data: p.extra_data, workflow_id: wfId, client_id: api.clientId, task,
@@ -3508,29 +4338,16 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
                 res = { ok: false, need_fallback: true, error: String(err?.message || err) };
             }
             if (res.ok) {
-                const job = { task, ids: res.ids || [], segOf: new Map(), total, done: 0, first: start + 1, cur: 0, submissionDone: true, over: false, viaBackend: true, workflow: targetWf, workflowId: wfId };
-                (res.ids || []).forEach((id, k) => job.segOf.set(id, (res.segs || [])[k]));
-                if (execStore && targetWf && job.ids.length) {
-                    const now = performance.now();
-                    const nodeKeys = Object.keys(p?.output || {});
-                    for (const pid of job.ids) {
-                        try {
-                            execStore.storeJob?.({
-                                id: pid, nodes: nodeKeys, promptOutput: p?.output || {},
-                                startTime: now, submissionAcceptedAt: now, workflow: targetWf, mode: "canvas",
-                            });
-                        } catch (_) {
-                            try { execStore.registerJobOwner?.(pid, targetWf); } catch (_) {}
-                        }
-                        try { if (wfId) execStore.registerJobWorkflowIdMapping?.(pid, wfId); } catch (_) {}
-                        try { if (execStore.queuedJobs?.[pid]?.outputs) execStore.showJobOutputs?.(pid); } catch (_) {}
-                    }
-                }
-                ed.__h3msJob = job;
-                watchJob(job, ed);
+                job.ids = res.ids || [];
+                job.ids.forEach((id, k) => job.segOf.set(id, (res.segs || [])[k]));
+                for (const pid of job.ids) ensureJobRegistered(pid, targetWf, wfId, p?.output);
+                job.pending = false;
+                watcher.replay();
                 ed.setRunText(`已提交 ${job.ids.length} 段，运行中……`);
                 h3Log(task, `已由后端提交 ${job.ids.length} 段。日志：${res.log || ""}`);
             } else if (res.need_fallback) {
+                job.over = true;
+                watcher.finish();
                 h3Log(task, `后端接口不可用（${res.error}），改用界面逐段提交。`, "warn");
                 if (submitFallback) await submitFallback({ targets, main, ed, start, total, task });
                 else {
@@ -3538,6 +4355,8 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
                     try { alert(`[H3 多段输入] 后端接口不可用（${res.error}），没法自动跑全部段。请把「输出第几段」改成具体的段号，一段一段运行。`); } catch (_) {}
                 }
             } else {
+                job.over = true;
+                watcher.finish();
                 h3Log(task, `提交失败：${res.error}`, "error");
                 ed.setRunText("");
                 try { alert(`[H3 多段输入] 提交失败：${res.error}\n任务编号：${task}，日志在 output/h3_logs/${task}.log`); } catch (_) {}
@@ -3561,12 +4380,45 @@ async function doRunAll(targets, getData, submitFallback, fallbackOriginal) {
 
 function installRunAll() {
     installApiForce();  // 最底层的拦截（api.queuePrompt）：不管界面用哪个入口提交，都能接管「输出第几段=0」
+    if (!api.__h3msAdopt) {
+        api.addEventListener("execution_start", (ev) => {
+            const d = ev?.detail;
+            const pid = d?.prompt_id;
+            if (!pid || !d?.workflow_id) return;
+            try {
+                const { execStore, wfStore } = getComfyStores();
+                const activeWf = wfStore?.activeWorkflow;
+                const activeWfId = activeWf?.activeState?.id ?? activeWf?.initialState?.id;
+                if (activeWf && activeWfId && activeWfId === d.workflow_id && !execStore?.rememberStampAndCheckActiveWorkflow?.(pid, d.workflow_id)) {
+                    ensureJobRegistered(pid, activeWf, d.workflow_id);
+                }
+            } catch (_) {}
+        });
+        api.addEventListener("executed", (ev) => {
+            const d = ev?.detail;
+            const pid = d?.prompt_id;
+            const execId = String(d?.display_node || d?.node || "");
+            if (!pid || !execId || !d?.output) return;
+            try {
+                const { execStore, wfStore } = getComfyStores();
+                if (execStore?.rememberStampAndCheckOutputOwner?.(pid, d.workflow_id)) return;
+                const activeWf = wfStore?.activeWorkflow;
+                const activeWfId = activeWf?.activeState?.id ?? activeWf?.initialState?.id;
+                if (activeWf && d.workflow_id && activeWfId === d.workflow_id) {
+                    ensureJobRegistered(pid, activeWf, d.workflow_id);
+                    applyNodeOutput(execId, d.output, d.merge, activeWf);
+                }
+            } catch (_) {}
+        });
+        api.__h3msAdopt = true;
+    }
     if (app.__h3msRunAll || typeof app.queuePrompt !== "function") return;
     const original = app.queuePrompt.bind(app);
     app.queuePrompt = async function (...args) {
         // 点的是「执行到选定的输出节点」：带着「只执行这些节点」的参数，直接交给官方，只跑选中的部分
-        const only = args[2];
-        if (only && (!Array.isArray(only) || only.length > 0)) {
+        const opt = args[2];
+        const onlyIds = Array.isArray(opt) ? opt : opt?.queueNodeIds;
+        if (Array.isArray(onlyIds) && onlyIds.length > 0) {
             partialCall++;
             try { return await original(...args); } finally { partialCall--; }
         }
@@ -3915,6 +4767,8 @@ function patchMergeNode(nodeType) {
     const onCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
         const r = onCreated?.apply(this, arguments);
+        this.previewMediaType = "video";
+        this.hideOutputImages = false;
         try {
             const c = getW(this, "control_after_generate");
             if (c && c.value === "randomize") c.value = "fixed";  // 「当前段号」的运行后控制默认固定（读取旧工作流时由保存的值覆盖）
@@ -3925,6 +4779,8 @@ function patchMergeNode(nodeType) {
     const onCfg = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
         const r = onCfg?.apply(this, arguments);
+        this.previewMediaType = "video";
+        this.hideOutputImages = false;
         try { hook(this); apply(this, "configure"); } catch (_) {}
         return r;
     };

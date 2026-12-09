@@ -984,14 +984,16 @@ def _ensure_h3_audio_layout_contract():
 
 
 def _append_audio_keyframe_to_conditioning(conditioning, audio_keyframe, overlap_frames, target_video, task=""):
-    """Append the audio continuation keyframe and avoid conflicting anchors in locked video prefix."""
+    """Clean conflicting anchors inside locked video prefix and optionally append the audio continuation keyframe."""
     if not isinstance(conditioning, (list, tuple)) or not conditioning:
         raise ValueError("条件输入不是有效的 ComfyUI CONDITIONING，请连接原始 H3 文本/参考条件。")
 
     target_frame_count = _h3_pixel_frames(target_video.shape[2])
     output = []
     dropped = []
-    h3t_log(task, f"  条件里原有的锚点位置：{h3t_anchors(conditioning)}；本段共 {target_frame_count} 帧；前 {overlap_frames} 帧被上一段锁定（落在这里的锚点会被移除）；要加的音频关键帧位置={audio_keyframe.get('resolved_frame_index')}")
+    audio_idx = audio_keyframe.get("resolved_frame_index") if isinstance(audio_keyframe, dict) else None
+    audio_note = f"要加的音频关键帧位置={audio_idx}" if audio_keyframe is not None else "音频衔接=复制（仅清理锁区冲突锚点）"
+    h3t_log(task, f"  条件里原有的锚点位置：{h3t_anchors(conditioning)}；本段共 {target_frame_count} 帧；前 {overlap_frames} 帧被上一段锁定（落在这里的锚点会被移除）；{audio_note}")
     for item in conditioning:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             raise ValueError("CONDITIONING 项目结构不正确，无法安全添加音频续接条件。")
@@ -1010,19 +1012,32 @@ def _append_audio_keyframe_to_conditioning(conditioning, audio_keyframe, overlap
                     f"已有参考帧锚定在 {position}，但当前视频只有 {target_frame_count} 帧。"
                     "请检查参考条件和目标 Latent 是否来自同一条工作流分支。"
                 )
+            kf_lat = keyframe.get("latent")
+            kf_frames = (
+                _h3_pixel_frames(int(kf_lat.shape[2]))
+                if (torch.is_tensor(kf_lat) and kf_lat.ndim == 5 and int(kf_lat.shape[2]) > 1)
+                else 1
+            )
             # The hard-copied video prefix owns the first N frames. Remove any
-            # competing guide/keyframe inside that interval, matching Motion Context.
-            if position < overlap_frames:
+            # competing guide/keyframe that lies wholly inside that locked interval,
+            # while keeping multi-frame video guides (e.g. anchored at 17*(head//17))
+            # that extend into the newly generated frames.
+            if position + kf_frames <= overlap_frames:
                 dropped.append(position)
                 continue
             kept.append(dict(keyframe))
-        metadata["minimax_keyframes"] = kept + [dict(audio_keyframe)]
+        if audio_keyframe is not None:
+            metadata["minimax_keyframes"] = kept + [dict(audio_keyframe)]
+        elif kept:
+            metadata["minimax_keyframes"] = kept
+        else:
+            metadata.pop("minimax_keyframes", None)
         output.append([embedding, metadata])
 
     if dropped:
         h3t_log(task, "已移除 %d 个落在硬锁前缀 0..%d 内的冲突参考锚点：%s。（这些引导图因为位置太靠前被上一段的内容盖住了；想让它起作用，请把引导点放到本段更靠后的位置）" % (
             len(dropped), overlap_frames - 1, sorted(set(dropped))), _lg.WARNING)
-    h3t_log(task, f"  加完音频关键帧后条件里的锚点位置：{h3t_anchors(output)}")
+    h3t_log(task, f"  清理/加锚后条件里的锚点位置：{h3t_anchors(output)}")
     return output
 
 
@@ -1537,6 +1552,10 @@ class MiniMaxH3LatentPrefixCopy:
         output_latent = target_latent.copy()
         output_conditioning = conditioning
         if audio_mode == AUDIO_COPY:
+            if conditioning is not None:
+                output_conditioning = _append_audio_keyframe_to_conditioning(
+                    conditioning, None, overlap_frames, target_video, task=tk
+                )
             end_coord = int(round(_H3_FRAME_RESCALE * audio_end_frame))
             a_len = int(target_audio.shape[-1])
             src_from, dst_from, dst_to = _audio_tail_placement(source_audio, audio_steps, end_coord, a_len)
@@ -1951,158 +1970,13 @@ class H3SeparateAVLatent:
         return (video_latent, audio_latent)
 
 
-# ---- 旧工作流兼容节点（原 h3_video_chain_nodes_v1_5.py）：只为打开旧存档，不建议新工作流使用
-class MiniMaxH3LatentLoad:
-    """Load a paired H3 AV latent; accepts files produced by the old Motion Context saver."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "读取文件夹或文件": (
-                    "STRING",
-                    {"default": "h3_latent_chain", "tooltip": "默认读取 output/h3_latent_chain；旧 H3 Motion Context 文件可将这里改为 h3_context。"},
-                ),
-                "读取编号": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": 0,
-                        "max": 9999,
-                        "step": 1,
-                        "control_after_generate": "fixed",
-                        "tooltip": "第一段保持 0（不读取上一段）；右侧控制方式选‘递增’，生成后自动变为 1，第二段读取第 1 段。",
-                    },
-                ),
-            }
-        }
-
-    RETURN_TYPES = ("LATENT",)
-    RETURN_NAMES = ("latent",)
-    FUNCTION = "load_latent"
-    CATEGORY = CATEGORY
-
-    @classmethod
-    def IS_CHANGED(cls, **kwargs):
-        try:
-            clip_index = int(kwargs["读取编号"])
-            if clip_index == 0:
-                return "first-clip-no-previous-latent"
-            path = _resolve_output_path(kwargs["读取文件夹或文件"], clip_index)
-            st = os.stat(path)
-            return f"{path}:{st.st_mtime_ns}:{st.st_size}"
-        except Exception:
-            # An unresolved file must not be served from a stale node cache.
-            return float("NaN")
-
-    def load_latent(self, **kwargs):
-        if _st_load is None:
-            raise RuntimeError("当前 Python 环境没有 safetensors，无法读取 H3 潜空间。")
-        clip_index = int(kwargs["读取编号"])
-        if clip_index == 0:
-            return (None,)
-        path = _resolve_output_path(kwargs["读取文件夹或文件"], clip_index)
-        data = _st_load(path)
-        if "video" not in data or "audio" not in data:
-            raise ValueError(
-                f"文件不是 H3 AV 潜空间文件（缺少 video/audio）：{path}。"
-                "普通 ComfyUI Save Latent 文件不能作为 H3 AV 潜空间读取。"
-            )
-        video = data["video"].contiguous().clone()
-        audio = data["audio"].contiguous().clone()
-        # Validate before exposing it to the graph.
-        _split_h3_latent({"samples": [video, audio]}, "读取的文件")
-        latent = {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
-        return (latent,)
-
-
-class MiniMaxH3OverlapTrim:
-    """Trim the duplicated decoded image prefix and the same duration from audio."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "图像": ("IMAGE", {"tooltip": "连接 H3 视频 VAE 解码后的图像序列。"}),
-                "修剪帧数": ("INT", {"default": 22, "min": 0, "max": 4096, "step": 1, "tooltip": "这里手动输入与前缀复制节点相同的重叠帧数。第二段及以后通常填 22；第一段填 0。"}),
-            },
-            "optional": {
-                "音频": ("AUDIO", {"tooltip": "连接同一段 H3 音频 VAE 解码后的音频；无音频时可不连接。"}),
-                "帧率": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 240.0, "step": 0.001, "tooltip": "必须与最终视频帧率一致；你的 H3 工作流通常使用 24 帧/秒。"}),
-                "音频尾长匹配": ("BOOLEAN", {"default": True, "tooltip": "开启后，修剪音频开头后再把音频长度校准到剩余视频时长：过长则截短，过短则在末尾补静音，避免每段累计约 8ms 的音画漂移。"}),
-            },
-        }
-
-    RETURN_TYPES = ("IMAGE", "AUDIO")
-    RETURN_NAMES = ("图像", "音频")
-    FUNCTION = "trim_overlap"
-    CATEGORY = CATEGORY
-
-    def trim_overlap(self, **kwargs):
-        images = kwargs["图像"]
-        trim_frames = max(0, int(kwargs["修剪帧数"]))
-        audio = kwargs.get("音频")
-        fps = float(kwargs.get("帧率", 24.0))
-        match_tail = bool(kwargs.get("音频尾长匹配", True))
-
-        if fps <= 0:
-            raise ValueError("帧率必须大于 0。")
-        if not torch.is_tensor(images) or images.ndim != 4:
-            raise ValueError("图像输入应为 ComfyUI IMAGE，形状为 [帧数, 高, 宽, 通道]。")
-
-        total_frames = int(images.shape[0])
-        if trim_frames >= total_frames and trim_frames > 0:
-            raise ValueError(f"要修剪 {trim_frames} 帧，但输入只有 {total_frames} 帧。")
-        output_images = images[trim_frames:] if trim_frames else images
-        output_audio = audio
-
-        if audio is not None:
-            if not isinstance(audio, dict) or "waveform" not in audio or "sample_rate" not in audio:
-                raise ValueError("音频输入格式不正确，缺少 waveform 或 sample_rate。")
-            waveform = audio["waveform"]
-            sample_rate = int(audio["sample_rate"])
-            if not torch.is_tensor(waveform) or waveform.ndim < 2 or sample_rate <= 0:
-                raise ValueError("音频 waveform 或 sample_rate 无效。")
-
-            cut_samples = int(round((trim_frames / fps) * sample_rate))
-            audio_samples = int(waveform.shape[-1])
-            if cut_samples >= audio_samples and trim_frames > 0:
-                raise ValueError(
-                    f"修剪 {trim_frames} 帧需要删除 {cut_samples} 个音频采样，"
-                    f"但音频只有 {audio_samples} 个采样。请检查帧率或音频输入。"
-                )
-            # Remove exactly the same elapsed time from decoded audio.
-            waveform = waveform[..., cut_samples:] if cut_samples else waveform
-
-            if match_tail:
-                frames_left = total_frames - trim_frames
-                wanted_samples = int(round(frames_left / fps * sample_rate))
-                have_samples = int(waveform.shape[-1])
-                if have_samples > wanted_samples:
-                    waveform = waveform[..., :wanted_samples]
-                elif have_samples < wanted_samples:
-                    # H3's 40 Hz audio grid rounds to the nearest step. If it
-                    # leaves a short tail, silence is the only honest fill.
-                    waveform = torch.nn.functional.pad(
-                        waveform, (0, wanted_samples - have_samples)
-                    )
-
-            output_audio = {**audio, "waveform": waveform}
-
-        return (output_images, output_audio)
-
-
 NODE_CLASS_MAPPINGS = {
-    "MiniMaxH3LatentLoad": MiniMaxH3LatentLoad,
-    "MiniMaxH3OverlapTrim": MiniMaxH3OverlapTrim,
     "MiniMaxH3LatentPrefixCopy": MiniMaxH3LatentPrefixCopy,
     "MiniMaxH3LatentSave": MiniMaxH3LatentSave,
     "H3SeparateAVLatent": H3SeparateAVLatent,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "MiniMaxH3LatentLoad": "H3 潜空间读取（旧）",
-    "MiniMaxH3OverlapTrim": "H3 续接重叠帧修剪（旧）",
     "MiniMaxH3LatentPrefixCopy": "H3 潜空间前缀复制",
     "MiniMaxH3LatentSave": "H3 潜空间保存",
     "H3SeparateAVLatent": "H3 音视频潜空间分离",

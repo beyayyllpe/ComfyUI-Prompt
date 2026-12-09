@@ -12,11 +12,18 @@
 
 · 目标模型由 ai_prompt_templates.json 的「视频模型规范」驱动，加一段就多一个选项
 · 五种模式自动判断：文生 / 首帧 / 首尾帧 / 尾帧 / 参考素材
-· 锁定要求全部用大白话填写，留空＝交给 AI
+· 默认负面保底词（防畸形手、水印、闪烁）静默生效，不占界面
 · 同时输出「提示词」（给模型）和「中文说明」（完整对照译文 + 决策回执）
 """
 
+import base64
+import hashlib
 import json
+import os
+import re
+import threading
+import time
+from io import BytesIO
 
 # ComfyUI V3 schema。参考图用它的 io.Autogrow 实现动态增减——
 # 和官方 MiniMaxH3ReferenceToVideo 同一套机制，由前端原生处理，
@@ -227,28 +234,6 @@ VIDEO_TEMPLATES = {
         "   例：[Shot 1] Live-action, cinematic, a medium-wide shot frames..."
     ),
 
-    # ===== 共用：说话人与台词 =====
-    "视频_对白": (
-        "【说话人与台词】（官方规则，标签和措辞不许改）\n"
-        "1. 会说话、唱歌或发出画外人声的主体，用稳定 ID：(S1)、(S2)。"
-        "多人同时说用复合 ID：(S1,S2)。同一个人跨镜头保持同一个 ID。"
-        "从不发声的角色不给 ID。\n"
-        "2. 说话人第一次出现时，要交代足以建立稳定身份的信息："
-        "角色类型、年龄、性别、是否在画面内、音高、音色、语速、口音。\n"
-        "3. 身份描述、ID、动作、语气都写在 <d> 外面；<d> 里面只放语言标签和用户给的原话。\n"
-        "   原话的每一个字和标点都要原样保留，不翻译、不改写。\n"
-        "   例：The young woman with a quiet, breathy voice (S1) says: "
-        "<d>[Chinese] \u4e0b\u4e00\u7ad9\u6211\u5c31\u4e0b\u8f66\u3002</d>\n"
-        "4. 画外音必须用固定措辞 says in an off-screen voiceover，"
-        "并在每个画外音 <d> 之后紧接着说明对应角色的嘴唇保持闭合。\n"
-        "   例：The man (S1) says in an off-screen voiceover: <d>[English] I still remember that road.</d> "
-        "while his lips remain completely closed.\n"
-        "5. 同一句台词跨越切点时，在两段的衔接处都写 <scenetrans>，"
-        "并明确说明声音跨切点继续（continues seamlessly across the cut 等）。\n"
-        "6. 台词被视频结尾截断时写 <cutoff>。\n"
-        "7. 台词时长要与镜头长度匹配，中文一秒约 3~4 个字。"
-    ),
-
     "视频_画面文字": (
         "【画面文字】画面上真实可见的横幅、招牌、标签、字幕、霓虹字，"
         "一律用英文双引号括起来，原文原标点照抄，不翻译。\n"
@@ -300,6 +285,48 @@ VIDEO_TEMPLATES = {
         "根据用户意图和这张尾帧，反推一个说得通的更早状态，"
         "再描述人物、物件、摄影机和场景如何逐步逼近这张参考图。"
     ),
+    "视频模式_动作迁移": (
+        "本次是【动作迁移 / 视频换人模式 Motion Transfer】：你同时看到了：\n"
+        "· 「源视频分段抽帧总览（<Video 1>）」：这是本段真实源视频按时间顺序抽取的画面，只提供动作、时间节奏、姿势朝向、机位运镜、场景环境、光影黑位以及需要保留的配角；\n"
+        "· 「参考图1..N（<Picture 1..N>）」：提供替换后的新主角身份、外貌、发型、全身服装、鞋履、或指定新道具/新环境。\n"
+        "\n"
+        "⚠ 最高优先级铁律（违背任何一条都会导致画面报废）：\n"
+        "1. 多视图/四视图融合：如果某张 <Picture N> 是包含正面/背面/侧面/特写等多格拼贴的设定图，必须把同一人物融合成一个统一的 <Subject N> 外貌穿搭描述；绝不写 collage、split panels、four panels、turnaround sheet、studio backdrop 等拼接/白底棚词，也绝不把设定图里的静止站姿抄进动作。\n"
+        "2. 防旧衣服/旧发型回漏死命令（重中之重）：<Subject N> 的外貌、发型、从头到脚每一件衣物、鞋履和配饰【100% 只来自 <Picture N>】。"
+        "源视频 <Video 1> 中原表演者的脸、发型、衣服（如抹胸、长裙、西装、高跟鞋、光脚、头饰）必须彻底抹除，在任何地方（包括 summary、retention_analysis、detailed_description）都绝对不许提及原表演者原来穿什么或怎么打扮，更绝对不许写出 \"as the guide specifies\"、\"restyle\" 或让 <Subject N> 换回源片衣服的话！\n"
+        "3. 配角与环境保护：如果 <Video 1> 中除被替换主角外还有其他伴舞、路人或背景人物，必须在 Count、站位、动作和原外貌上 100% 保持原样，绝不把 <Picture N> 的脸或衣服套到配角身上，也不要凭空给配角加眼镜/帽子。\n"
+        "4. 光影色温与暗部黑位铁律（防遮罩黑边）：主光方向与冷暖色温必须严格对齐 <Video 1> 抽帧中周围配角与环境的真实光照（配角是冷白/中性白光就写中性白或冷白光；打火机、蜡烛等小火苗仅算局部微弱火光点，绝不算全局暖光，严禁擅自写成 \"warm cream tones\"）；暗部背景必须保留原片自然灰黑/暗调层次（如 dark indoor stage、muted dark background），【绝对禁止】写出 pitch-black、pure black、jet-black、deep black void 等压死暗部黑位的词。\n"
+        "5. 机位与分镜 100% 锁定原片铁律：仔细比对 <Video 1> 抽帧各格的背景视野边界。只要背景视野没有明显的推近/拉远/摇移变化，就必须写成固定机位（如 the camera holds a static medium shot 或 fixed eye-level framing），【绝对禁止】擅自编造 pushes in、pulls back、pans、orbits 等原片没有的运镜！除非抽帧中真实发生跨机位硬切，否则全程只写 [Shot 1]，禁止拆写 [Shot 2] 或 At MM:SS.mmm 时间戳。\n"
+        "\n"
+        "⚠ H3 输出结构：当目标模型使用六段结构时，第一行必须原样输出 `motion_transfer:`，随后按顺序写六段：\n"
+        "motion_transfer:\n"
+        "subject_definitions:\n"
+        "<Subject 1> is the ... shown in <Picture 1>; it/she/he takes the place of the target performer in <Video 1>.\n"
+        "summary:\n"
+        "[video generation + reference] 1~2 句说明谁替代了 <Video 1> 中哪位表演者并完整复刻其动作，同时保留了原片的机位、节奏与未替换的环境/配角。\n"
+        "retention_analysis:\n"
+        "<Subject 1> (<Picture 1>): fully_preserved - rendering style, facial identity, hair, body proportions, and full outfit (list top-to-bottom clothing and footwear from <Picture 1>) stay strictly identical to <Picture 1> in every frame, including turns, back views, and spins.\n"
+        "<Video 1>: attribute_transfer - body motion sequence, gestures, head turns, gaze, expressions, timing, camera framing, lighting, shadows, and all unchanged bystanders/background are followed; the original replaced performer's face, hair, and clothing are completely erased and never shown.\n"
+        "detailed_description:\n"
+        "[Shot 1] 先写本段在 <Video 1> 抽帧里看到的真实场景、光线方向/色温、自然暗部背景与配角站位；再用 First / Then / Finally 按时间顺序逐拍写出 <Subject 1>（穿着 <Picture 1> 的衣服与鞋）执行的动作、重心、手臂、转头、视线与表情，并与配角、原片真实机位（固定或真实运动）严格对齐。\n"
+        "overall_soundscape:\n"
+        "non_diegetic_music:\n"
+        "⚠ 动作迁移模式下，<Video 1> 指的就是接入的「源视频」，不需要额外在 subject_definitions 里写一行 <Video 1> 的外观定义。"
+    ),
+    "视频_多段互通": (
+        "【多段视频全局与滚动互通规范】\n"
+        "这条完整视频共切分为 {total} 段；你当前只负责编写其中【第 {seg}/{total} 段】的提示词（段间衔接：{join}）。\n"
+        "{seg_extra}\n"
+        "编写本段时必须严格遵守以下两条核心法则（同物同词 · 异景实锚，绝不机械照搬）：\n"
+        "1. 【相同的东西，必须用完全相同的英文词】：对照下面提供的「前序已定稿提示词」，"
+        "凡在本段画面或剧情中依然存在的同一元素——同一个 <Subject N> 的外貌/发型/从头到脚穿搭、"
+        "同一个未变的场景环境陈设、未变的主光方向与冷暖色温、还在场上的同一批配角——"
+        "必须直接沿用前段提示词里用过的英文原词，不要擅自改写近义词、增删衣饰细节或擅自改变光影冷暖措辞。\n"
+        "2. 【不同的东西，必须按本段实际画面/剧情如实锚定】：不要死套前段的动作或景别！"
+        "凡在本段实拍抽帧（或本段大纲）中发生变化的部分——新的动作阶段、转身/背身/仰俯角、机位推拉平移或切镜、"
+        "新出场或退场的配角、画面里真实发生的光线明暗与场景切换——必须 100% 按本段实际情况如实描写，确保动作顺接且画面准确。\n"
+        "3. 【中文说明回执】在中文说明的「我替你补了什么」里单列一条，说明本段是如何沿用前段不变设定，又是如何锚定本段新变化的。"
+    ),
     "视频模式_参考素材": (
         "本次是【全参考模式 Ref2VA】：给你的图片不是画面，是素材库。\n"
         "\u300c参考图1\u300d对应 <Picture 1>，\u300c参考图2\u300d对应 <Picture 2>，编号严格一一对应。\n"
@@ -317,7 +344,7 @@ VIDEO_TEMPLATES = {
         "\u300cNOTE: reference images were not visible\u300d，不要靠猜编一套出来。\n"
         "\n"
         "先逐张看图，把看到的内容抽象成 <Subject N>：这个人的长相发型服装、"
-        "这个场景的陈设光线、这件道具的材质。用户在\u300c你的想法\u300d或\u300c我的具体要求\u300d里指定了"
+        "这个场景的陈设光线、这件道具的材质。用户在\u300c你的想法\u300d里指定了"
         "\u300c只取什么、不沿用什么\u300d的，以他写的为准；没指定的由你判断。\n"
         "\n"
         "⚠ 身份锁定是本模式最重要的一格，而且必须【每个镜头重复引用一次】——"
@@ -328,17 +355,8 @@ VIDEO_TEMPLATES = {
     ),
 
     # ===== 全参考模式：六段结构 =====
-    "视频_锁定设定": (
-        "【锁定设定】用户锁定了下面这些内容，节点会把它们原样放进提示词：\n"
-        "1. subject_definitions 里锁定的那几条照抄即可，节点之后还会原样替换一遍。"
-        "正文、summary、retention_analysis 里继续用同样的标签。"
-        "只有用户这次新接了参考图、需要新的标签时，才另起新编号。\n"
-        "2. detailed_description 里 [Shot 1] 前面的风格句照抄锁定的那一句。\n"
-        "3. 场景和光线以锁定内容为准。正文里写到光线时，不要用比它更强的形容词"
-        "（比如 bright rim light、dramatic、intense、glowing），不要改光的方向和颜色。"
-    ),
     "视频_接续上一段": (
-        "【接续上一段】本次接入了「上一段结尾」：这是上一段视频实际拍出来的最后一帧。\n"
+        "【接续上一段】本次读取到了「上一段结尾」：这是上一段视频实际生成的最后一帧。\n"
         "用户的工作流会把上一段最后一小段画面直接放进本段视频的开头，"
         "所以本段开头已经定死了，就是这一帧的样子。你的任务是从这里接着拍，不是重新开场。\n"
         "1. [Shot 1] 必须从这一帧的画面开始写：景别、机位高度和方位、人物在画面里的位置、"
@@ -394,17 +412,6 @@ VIDEO_TEMPLATES = {
         "non_diegetic_music:\n"
         "  规则与其它模式相同。"
     )
-    ),
-
-    # ===== 共用：用户钉死的要求 =====
-    "视频_锁定要求": (
-        "【用户钉死的要求】下面这些是用户自己写的，必须原样落实：\n"
-        "· 不许改写成你认为更好的处理，不许用近义的做法替换。\n"
-        "· 用户用大白话写的，你负责翻译成官方词表里的专业表达，但意思一个字都不能变。\n"
-        "· 如果某条和上面的拍摄设置冲突，以用户写的这条为准，"
-        "并在中文说明里说清楚哪一条覆盖了哪个设置。\n"
-        "· 用户没写到的格子，照常由你补齐。\n"
-        "· ⚠ 用户在这里明确要的东西，优先级【高于】后面那份默认的负面清单。比如用户说要叠化转场，就照给，不要因为默认清单里写了\u300c不要叠化\u300d而拒绝。"
     ),
 
     "视频_负面默认": (
@@ -720,17 +727,16 @@ TEMPLATE_VERSIONS = {
     "视频_声景守则": 3,
     "视频_配乐守则": 3,
     "视频_镜头规则": 1,
-    "视频_对白": 3,
     "视频_画面文字": 1,
     "视频模式_文生视频": 3,
     "视频模式_首帧": 3,
     "视频模式_首尾帧": 3,
     "视频模式_尾帧": 3,
-    "视频模式_参考素材": 5,
+    "视频模式_动作迁移": 2,
+    "视频_多段互通": 1,
+    "视频模式_参考素材": 6,
     "视频_全参考格式": 2,
-    "视频_接续上一段": 1,
-    "视频_锁定设定": 1,
-    "视频_锁定要求": 2,
+    "视频_接续上一段": 2,
     "视频_负面默认": 3,
     "视频_负面写法": 3,
     "视频_输出要求": 8,
@@ -912,73 +918,482 @@ def _parse_prompt_zh(text):
 
 
 
-# ─── 锁定设定 ──────────────────────────────────────────────────────────────────
-# 拍连续故事时，人物定义和 [Shot 1] 前的风格句每段都让 AI 重写一遍，
-# 措辞一变衣服颜色就跟着漂（white → beige → cream）。
-# 锁定以后这两处由代码原样替换，不经过 AI。只对参考图模式（六段格式）有效。
-_LABEL_RE = __import__("re").compile(r"^\s*(<(?:Subject|Picture|Video|Audio)\s*\d+>)")
+_MEM_LOCK = threading.RLock()
+_MEM_MAX_KEEP = 30
+_MEM_STALE_DAYS = 7
+_CACHE_LOCK = threading.RLock()
+_CACHE_MAX_KEEP = 80
+_CACHE_STALE_DAYS = 7
 
 
-def _label_of(line):
-    import re
-    m = _LABEL_RE.match(line or "")
-    return re.sub(r"\s+", " ", m.group(1)) if m else ""
+def _load_ms_module():
+    """Safely locate the loaded H3MultiSegmentInput module without duplicating state."""
+    import sys
+
+    for name in ("comfy_custom_nodes.h3_multisegment_input", "h3_multisegment_input"):
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "parse_timeline"):
+            return mod
+    try:
+        import h3_multisegment_input as mod
+
+        return mod
+    except Exception:
+        return None
 
 
-def _parse_lock(text):
-    """把「锁定设定」框里的内容拆成 (定义行列表, 风格句)。
-    允许整段连标题一起粘进来：—— 开头的行、字段名行都会被跳过。"""
-    defs, style = [], []
-    for raw in (text or "").splitlines():
-        ln = raw.strip()
-        if not ln or ln.startswith("—") or ln.startswith("-") and ln.endswith("-"):
+def _prompt_memory_dir():
+    try:
+        import folder_paths
+
+        root = os.path.realpath(folder_paths.get_output_directory())
+    except Exception:
+        from _shared import HERE
+
+        root = os.path.realpath(os.path.join(HERE, "_prompt_output"))
+    d = os.path.join(root, "h3_prompt_memory")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _prune_prompt_memory(keep_id=""):
+    try:
+        d = _prompt_memory_dir()
+        now = time.time()
+        items = []
+        for fn in os.listdir(d):
+            if not fn.endswith(".json"):
+                continue
+            mid = fn[:-5]
+            if mid == keep_id:
+                continue
+            fp = os.path.join(d, fn)
+            try:
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
+            if now - mt > _MEM_STALE_DAYS * 86400:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+            else:
+                items.append((mt, fp))
+        items.sort()
+        extra = len(items) + (1 if keep_id else 0) - _MEM_MAX_KEEP
+        for _mt, fp in items[: max(0, extra)]:
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _load_prompt_memory(mem_id):
+    if not mem_id:
+        return {}
+    path = os.path.join(_prompt_memory_dir(), f"{mem_id}.json")
+    with _MEM_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def _save_prompt_memory(mem_id, seg, prompt_text, meta=None):
+    if not mem_id or not prompt_text:
+        return
+    path = os.path.join(_prompt_memory_dir(), f"{mem_id}.json")
+    tmp = path + ".tmp"
+    with _MEM_LOCK:
+        data = _load_prompt_memory(mem_id) or {"mem_id": mem_id, "segments": {}}
+        if not isinstance(data.get("segments"), dict):
+            data["segments"] = {}
+        now = time.time()
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                data[k] = v
+        data["updated"] = now
+        data["segments"][str(int(seg))] = {"prompt": str(prompt_text), "updated": now}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    _prune_prompt_memory(keep_id=mem_id)
+
+
+def _fixed_cache_dir():
+    d = os.path.join(_prompt_memory_dir(), "cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _prune_fixed_cache(keep_key=""):
+    try:
+        d = _fixed_cache_dir()
+        now = time.time()
+        items = []
+        for fn in os.listdir(d):
+            if not fn.endswith(".json"):
+                continue
+            ck = fn[:-5]
+            if ck == keep_key:
+                continue
+            fp = os.path.join(d, fn)
+            try:
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
+            if now - mt > _CACHE_STALE_DAYS * 86400:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+            else:
+                items.append((mt, fp))
+        items.sort()
+        extra = len(items) + (1 if keep_key else 0) - _CACHE_MAX_KEEP
+        for _mt, fp in items[: max(0, extra)]:
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _load_fixed_cache(cache_key):
+    if not cache_key:
+        return None
+    path = os.path.join(_fixed_cache_dir(), f"{cache_key}.json")
+    with _CACHE_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("prompt"):
+                return data
+            return None
+        except Exception:
+            return None
+
+
+def _save_fixed_cache(cache_key, payload):
+    if not cache_key or not isinstance(payload, dict) or not payload.get("prompt"):
+        return
+    path = os.path.join(_fixed_cache_dir(), f"{cache_key}.json")
+    tmp = path + ".tmp"
+    with _CACHE_LOCK:
+        data = dict(payload)
+        data["updated"] = time.time()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    _prune_fixed_cache(keep_key=cache_key)
+
+
+def _video_to_grid_b64(video_tensor, head_frames=0, fps=24.0):
+    """Sample <=6 frames by index from memory tensor into 1 compact JPEG storyboard grid."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    n_frames = int(video_tensor.shape[0])
+    orig_h = int(video_tensor.shape[1])
+    orig_w = int(video_tensor.shape[2])
+    if n_frames <= 0:
+        raise RuntimeError("「源视频」没有任何画面帧。")
+    if n_frames <= 6:
+        indices = list(range(n_frames))
+    else:
+        indices = sorted({min(n_frames - 1, int(round(i * (n_frames - 1) / 5.0))) for i in range(6)})
+
+    max_cell = 440
+    scale = min(1.0, float(max_cell) / float(max(orig_w, orig_h)))
+    cw = max(64, int(round(orig_w * scale)))
+    ch = max(64, int(round(orig_h * scale)))
+    font = ImageFont.load_default()
+    cells = []
+    for idx in indices:
+        arr = (video_tensor[idx, ..., :3].detach().float().clamp(0.0, 1.0).cpu().numpy() * 255.0).astype("uint8")
+        im = Image.fromarray(arr)
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        if im.size != (cw, ch):
+            im = im.resize((cw, ch), Image.LANCZOS)
+        draw = ImageDraw.Draw(im)
+        sec = idx / float(fps or 24.0)
+        tag = f"#{idx + 1}/{n_frames} {sec:.1f}s"
+        if head_frames > 0 and idx < int(head_frames):
+            tag += " [OVLP]"
+        draw.rectangle([0, 0, min(cw, 8 + len(tag) * 7), 18], fill=(0, 0, 0))
+        draw.text((4, 3), tag, fill=(255, 235, 120), font=font)
+        cells.append(im)
+
+    cols = min(3, len(cells))
+    rows = (len(cells) + cols - 1) // cols
+    pad = 4
+    canvas = Image.new("RGB", (cols * cw + (cols - 1) * pad, rows * ch + (rows - 1) * pad), (24, 24, 24))
+    for i, im in enumerate(cells):
+        r, c = divmod(i, cols)
+        canvas.paste(im, (c * (cw + pad), r * (ch + pad)))
+
+    buf = BytesIO()
+    canvas.save(buf, format="JPEG", quality=82, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return b64, n_frames, (orig_w, orig_h), canvas.size, indices
+
+
+def _extract_video_last_frame(video_path):
+    """Read only the last frame of a short generated clip mp4 as [1,H,W,3] float32 CPU tensor."""
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    import numpy as np
+    import torch
+
+    rgb = None
+    try:
+        import av
+
+        with av.open(video_path) as c:
+            s = c.streams.video[0]
+            if s.duration and s.time_base:
+                seek_pts = max(0, int((float(s.duration * s.time_base) - 0.5) / float(s.time_base)))
+                try:
+                    c.seek(seek_pts, stream=s, backward=True)
+                except Exception:
+                    pass
+            last = None
+            for fr in c.decode(s):
+                last = fr
+            if last is not None:
+                rgb = last.to_ndarray(format="rgb24")
+    except Exception:
+        rgb = None
+
+    if rgb is None:
+        try:
+            import cv2
+
+            cap = cv2.VideoCapture(video_path)
+            if cap.isOpened():
+                cnt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if cnt > 1:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, cnt - 3))
+                ok, bgr = cap.read()
+                while ok:
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    ok, bgr = cap.read()
+                cap.release()
+        except Exception:
+            rgb = None
+
+    if rgb is None:
+        return None
+    return torch.from_numpy(rgb.astype(np.float32) / 255.0).unsqueeze(0)
+
+
+def _detect_multiseg_context(prompt_dict, unique_id):
+    """Detect active H3MultiSegmentInput >=2 segments for rolling prompt continuity.
+
+    Single-segment runs (or workflows without H3MultiSegmentInput) return None so they incur zero overhead.
+    """
+    if not isinstance(prompt_dict, dict) or not prompt_dict:
+        return None
+    ms_mod = _load_ms_module()
+    if ms_mod is None:
+        return None
+
+    ms_all = {
+        str(k): v
+        for k, v in prompt_dict.items()
+        if isinstance(v, dict) and v.get("class_type") == ms_mod.H3T_MS_TYPE
+    }
+    if not ms_all:
+        return None
+
+    ms_id = ms_node = None
+    uid = str(unique_id) if unique_id not in (None, "") else ""
+    if uid:
+        up = ms_mod.h3t_upstream(prompt_dict, uid)
+        hit = {k: v for k, v in ms_all.items() if k in up}
+        if len(hit) == 1:
+            ms_id, ms_node = next(iter(hit.items()))
+        elif len(hit) > 1:
+            tasked = {k: v for k, v in hit.items() if ms_mod.h3t_clean_id((v.get("inputs") or {}).get("任务编号"))}
+            ms_id, ms_node = next(iter((tasked or hit).items()))
+        elif len(ms_all) == 1:
+            cand_id, cand_node = next(iter(ms_all.items()))
+            # Unlinked side-by-side: only pair if both reach at least one shared downstream node.
+            shared = False
+            for k, v in prompt_dict.items():
+                if not isinstance(v, dict) or str(k) in (uid, cand_id):
+                    continue
+                ku = ms_mod.h3t_upstream(prompt_dict, str(k))
+                if uid in ku and cand_id in ku:
+                    shared = True
+                    break
+            if shared:
+                ms_id, ms_node = cand_id, cand_node
+    elif len(ms_all) == 1:
+        ms_id, ms_node = next(iter(ms_all.items()))
+
+    if ms_node is None:
+        return None
+
+    inp = ms_node.get("inputs") or {}
+    try:
+        seg = int(inp.get("输出第几段") or 0)
+    except (TypeError, ValueError):
+        seg = 0
+    if seg < 1:
+        return None
+
+    try:
+        tl = ms_mod.parse_timeline(inp.get("时间线数据") or "")
+        ms_mod.apply_linked_prompts(tl, inp)
+    except Exception:
+        return None
+
+    segs = tl.get("segments") or []
+    total = len(segs)
+    if total <= 1 or seg > total:
+        return None
+
+    mode = str(inp.get("生成模式") or ms_mod.MODE_REF)
+    is_ve = mode == ms_mod.MODE_VE
+    task = ms_mod.h3t_clean_id(inp.get("任务编号"))
+
+    plan_note = ""
+    seg_frames = 0
+    if is_ve:
+        try:
+            ms_mod.h3t_ve_apply(tl, inp, prompt_dict, ms_id)
+            joins = ms_mod.h3t_ve_joins(tl)
+            join = "硬切" if seg == 1 else joins[seg - 1]
+            ve_s = ms_mod.h3t_ve_settings(tl)
+            head = 0 if join == "硬切" else int(ve_s["head"])
+        except Exception:
+            join, head = ("硬切", 0)
+        try:
+            vfile = (tl.get("video") or {}).get("file")
+            if vfile:
+                vpath = ms_mod._input_path(vfile)
+                info = ms_mod.ve_probe(vpath)
+                total_f = max(5, int(float(info.get("duration") or 0.0) * ms_mod.H3T_VE_FPS + 0.5))
+                plan, _ = ms_mod.h3t_ve_plan(tl, total_f)
+                if 1 <= seg <= len(plan):
+                    seg_frames = int(plan[seg - 1].get("sampled") or 0)
+                chunks = []
+                for e in plan:
+                    i1 = e["index"] + 1
+                    t0 = e["story_start"] / float(ms_mod.H3T_VE_FPS)
+                    t1 = e["story_end"] / float(ms_mod.H3T_VE_FPS)
+                    mark = "★当前" if i1 == seg else ("已写" if i1 < seg else "后续")
+                    chunks.append(f"第{i1}段[{t0:.1f}~{t1:.1f}s,{mark}]")
+                plan_note = "全片切分时间轴：" + " / ".join(chunks)
+        except Exception:
+            plan_note = ""
+    else:
+        pj = ms_mod.h3t_prefix_join(prompt_dict, ms_id)
+        dj = "硬切" if mode == ms_mod.MODE_FL else "复制"
+        if pj:
+            dj = "硬切" if pj == "图片引导" else pj
+        join = "硬切" if seg == 1 else dj
+        head = 0 if join == "硬切" else int(ms_mod.h3t_overlap(prompt_dict, 22, ms_id))
+        try:
+            for _nid, _nd in prompt_dict.items():
+                if not isinstance(_nd, dict):
+                    continue
+                if "MinimaxH3" in str(_nd.get("class_type") or "") or "MiniMaxH3" in str(_nd.get("class_type") or ""):
+                    _lv = (_nd.get("inputs") or {}).get("length")
+                    if isinstance(_lv, (int, float)) and int(_lv) > 0:
+                        seg_frames = int(_lv)
+                        break
+        except Exception:
+            pass
+
+    outline_lines = []
+    if not is_ve:
+        common_p = (tl.get("common") or {}).get("prompt") or ""
+        if str(common_p).strip():
+            outline_lines.append("全局共同要求：" + str(common_p).strip()[:200])
+        for i, sg in enumerate(segs, 1):
+            sp = str((sg or {}).get("prompt") or "").strip()
+            if len(sp) > 180:
+                sp = sp[:180] + "…"
+            tag = "★当前编写" if i == seg else ("前段" if i < seg else "后续")
+            outline_lines.append(f"  第{i}段[{tag}]：{sp or '（沿用全局想法）'}")
+
+    prev_tail_video_path = ""
+    if not is_ve and seg >= 2 and join != "硬切" and task:
+        try:
+            reg = ms_mod.h3t_reg_load(task) or {}
+            rel = ((reg.get("segments") or {}).get(str(seg - 1)) or {}).get("video")
+            p = ms_mod.h3t_abs(rel) if rel else None
+            if p and os.path.isfile(p):
+                prev_tail_video_path = p
+        except Exception:
+            prev_tail_video_path = ""
+
+    if task:
+        mem_id = f"task_{task}"
+    else:
+        sig_obj = {
+            "ms": ms_id,
+            "mode": mode,
+            "total": total,
+            "vf": (tl.get("video") or {}).get("file"),
+            "cuts": tl.get("cuts"),
+            "common": (tl.get("common") or {}).get("prompt"),
+            "segs": [s.get("prompt") for s in segs],
+        }
+        digest = hashlib.sha1(json.dumps(sig_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        mem_id = f"manual_{digest}"
+
+    extra_parts = []
+    if seg >= 2 and join != "硬切" and head > 0:
+        extra_parts.append(f"注：第 {seg} 段与第 {seg - 1} 段之间有 {head} 帧（约 {head / 24.0:.2f} 秒）衔接重合区，开头状态需自然承接第 {seg - 1} 段结尾。")
+    if plan_note:
+        extra_parts.append(plan_note)
+    if outline_lines:
+        extra_parts.append("各段故事/分镜大纲：\n" + "\n".join(outline_lines))
+
+    return {
+        "mem_id": mem_id,
+        "task": task,
+        "ms_id": ms_id,
+        "mode": mode,
+        "is_ve": is_ve,
+        "seg": seg,
+        "total": total,
+        "join": join,
+        "head": head,
+        "seg_frames": seg_frames,
+        "seg_extra": "\n".join(extra_parts),
+        "prev_tail_video_path": prev_tail_video_path,
+    }
+
+
+def _collect_prev_prompts(mem_id, seg):
+    """Return up to 2 deduplicated rolling previous prompts: [(1, p1), (seg-1, p_prev)]."""
+    if not mem_id or seg < 2:
+        return []
+    mem = _load_prompt_memory(mem_id)
+    segs = mem.get("segments") if isinstance(mem, dict) else None
+    if not isinstance(segs, dict):
+        return []
+    out = []
+    seen = set()
+    for idx in (1, seg - 1):
+        if idx < 1 or idx >= seg or idx in seen:
             continue
-        low = ln.lower().rstrip(":：")
-        if low in ("subject_definitions", "detailed_description", "风格", "人物定义"):
-            continue
-        if _label_of(ln):
-            defs.append(ln)
-        else:
-            style.append(ln)
-    return defs, " ".join(style).strip()
+        ent = segs.get(str(idx))
+        txt = str((ent or {}).get("prompt") or "").strip() if isinstance(ent, dict) else ""
+        if txt:
+            seen.add(idx)
+            out.append((idx, txt))
+    return out
 
-
-def _extract_lock(prompt):
-    """从一份参考图模式的提示词里抠出定义行和风格句，拼成可以直接粘回去的锁定设定。"""
-    import re
-    m = re.search(r"subject_definitions:(.*?)\n\s*summary:", prompt or "", re.S)
-    defs = [l.strip() for l in m.group(1).splitlines() if _label_of(l)] if m else []
-    m2 = re.search(r"detailed_description:(.*?)\[Shot\s*1\]", prompt or "", re.S)
-    style = " ".join(l.strip() for l in m2.group(1).splitlines() if l.strip()) if m2 else ""
-    if not defs:
-        return ""
-    return "\n".join(defs + ([style] if style else []))
-
-
-def _apply_lock(prompt, defs, style):
-    """把锁定内容原样替换进提示词。返回 (新提示词, 替换了什么, 没替换成的原因)。
-    锁定的标签用锁定版本；这次 AI 新加的标签（比如新接了一张参考图）保留。"""
-    import re
-    done, fail = [], []
-    if defs:
-        m = re.search(r"(subject_definitions:)(.*?)(\n\s*summary:)", prompt, re.S)
-        if m:
-            locked = {_label_of(d) for d in defs}
-            extra = [l.strip() for l in m.group(2).splitlines()
-                     if _label_of(l) and _label_of(l) not in locked]
-            new = "\n" + "\n".join(defs + extra) + "\n"
-            prompt = prompt[:m.start(2)] + new + prompt[m.end(2):]
-            done.append("人物定义")
-        else:
-            fail.append("找不到 subject_definitions 段")
-    if style:
-        m = re.search(r"(detailed_description:)(.*?)(\[Shot\s*1\])", prompt, re.S)
-        if m:
-            prompt = prompt[:m.start(2)] + "\n" + style + "\n\n" + prompt[m.end(2):]
-            done.append("风格句")
-        else:
-            fail.append("找不到 detailed_description 里 [Shot 1] 前面的位置")
-    return prompt, done, fail
 
 # ─── 节点 ──────────────────────────────────────────────────────────────────────
 class VideoPromptWriter(io.ComfyNode):
@@ -1008,12 +1423,11 @@ class VideoPromptWriter(io.ComfyNode):
                     "尾帧图", optional=True,
                     tooltip="视频的最后一帧。和首帧一起接 = 首尾帧模式；只接它 = 尾帧模式。\n⚠ 不能和「参考图」同时使用"),
                 io.Image.Input(
-                    "上一段结尾", optional=True,
-                    tooltip="拍连续的下一段时，接上一段视频的最后一帧。\n"
-                            "这张图【只给写提示词的 AI 看】，不会发给视频模型，也不占参考图编号。\n"
-                            "AI 会从这个画面开始写本段的第一个镜头，开头 1.5 秒内不切镜头，"
-                            "保证和你插进潜空间开头的那几帧对得上。\n"
-                            "可以和参考图一起用；不能和首帧图一起用（首帧图本身就是开头）。"),
+                    "源视频", optional=True,
+                    tooltip="接入「H3 多段输入」的「缩放视频」或任意视频帧序列。\n"
+                            "接了它会自动进入【动作迁移 / 视频换人】模式（生成 motion_transfer: 提示词）：\n"
+                            "节点只从当前段内存里按索引抽最多 6 帧拼成 1 张小图发送给 AI，极快且不爆 API。\n"
+                            "⚠ 不能和首帧图／尾帧图同时使用；可与参考图1..9 配合换人/换装/换背景。"),
                 io.Autogrow.Input(
                     "参考图", optional=True,
                     template=io.Autogrow.TemplateNames(
@@ -1033,8 +1447,11 @@ class VideoPromptWriter(io.ComfyNode):
                     tooltip="列表来自 ai_prompt_templates.json 的「视频模型规范」。\n"
                             "想支持新模型，在那里照格式加一段规范，重启后即出现在这里。"),
                 io.Int.Input(
-                    "视频时长", default=5, min=1, max=60,
-                    tooltip="秒。H3 支持 4~15 秒整数。\n时长越短，能塞下的变化越少——节点会算给你看"),
+                    "视频时长", default=5, min=0, max=60,
+                    tooltip="秒。H3 支持 4~15 秒整数。\n"
+                            "接入「源视频」时自动变为 0 并锁定，按当前段实际帧数（帧数 ÷ 24）换算秒数；"
+                            "配合「H3 多段输入」时同样自动按本段帧数算。\n"
+                            "0 = 自动；没有任何帧数来源时按 5 秒处理。"),
 
                 # ── 五个拍摄开关：默认全部交给 AI 判断 ──
                 io.Int.Input(
@@ -1069,10 +1486,11 @@ class VideoPromptWriter(io.ComfyNode):
                             "表情突变那一帧最容易换脸。选「保持不变」时情绪仍可细微递进，\n"
                             "只是不会在某一秒切换成另一种情绪"),
                 io.Combo.Input(
-                    "声音", options=["静音", "环境音", "环境音+动作音", "再加配乐"], default="环境音",
-                    tooltip="预算支出：再加配乐 1 点\n"
-                            "声音层越多，模型要同时对齐的东西越多，容易糊成一团。\n"
-                            "不支持声音的模型会自动忽略此项"),
+                    "声音", options=["静音", "环境音", "环境音+动作音", "再加配乐"], default="环境音+动作音",
+                    tooltip="静音：全程静音（N/A）\n"
+                            "环境音：仅空间环境底噪、无人物动作音效与配乐（安静室内场景几乎无声）\n"
+                            "环境音+动作音：环境底噪 + 脚步/衣料/呼吸等物理动作音效（无背景配乐）\n"
+                            "再加配乐：环境底噪 + 动作音效 + 画外背景配乐（预算支出 1 点；不支持声音的模型会自动忽略此项）"),
                 io.Combo.Input(
                     "风格预设", options=(presets or ["不使用"]), default="不使用",
                     tooltip="整条片子的视觉风格锁定，内容提炼自 MiniMax 官方风格技能。\n"
@@ -1093,47 +1511,13 @@ class VideoPromptWriter(io.ComfyNode):
                             "接了图片时自动压到保守，保证忠实于画面"),
                 io.Combo.Input(
                     "每次运行", options=["固定", "随机", "直通"], default="固定",
-                    tooltip="固定：内容不变时复用上次结果，不重复扣费\n"
-                            "随机：每次重新设计一版\n"
+                    tooltip="固定：内容与图片指纹不变时复用本地磁盘缓存（0 秒直出、重启也不重复扣费）\n"
+                            "随机：每次重新设计一版（动作迁移模式下只重整措辞，不篡改原片光影和机位）\n"
                             "直通：【不调用 AI】，把「你的想法」框里的内容原样当提示词输出。\n"
                             "　　　用于手改提示词后重跑，或复用之前写好的一条。\n"
                             "　　　节点仍会帮你做格式自检（镜头编号、官方字段、非官方写法），"
                             "结果写在中文说明里。"),
 
-                io.String.Input(
-                    "锁定设定", multiline=True, default="",
-                    placeholder="拍连续故事时用。第一段跑完，把中文说明最后的「锁定设定」整段复制进来，"
-                                "后面每段都会原样沿用。开新故事时清空。",
-                    tooltip="人物定义和 [Shot 1] 前面的风格句（含场景和光线），由节点【原样】放进提示词，"
-                            "不经过 AI，所以每一段一字不差，衣服颜色不会一段段漂掉。\n"
-                            "只对参考图模式有效。\n"
-                            "第一段框空着运行，中文说明最后会给出现成的一段，复制进来即可。\n"
-                            "中途换装：换好参考图，清空这个框跑一段，再把新生成的那段粘回来。"),
-
-                # ── 你想要什么，一个框写完 ──
-                io.String.Input(
-                    "我的具体要求", multiline=True, default="", **adv,
-                    placeholder="大白话随便写，不用分类。例如：\n"
-                                "我要脸的大特写\n"
-                                "第2个镜头从背后拍她\n"
-                                "背景糊掉\n"
-                                "手要一直拿着那把伞",
-                    tooltip="你写的每一条都【必须】被落实，不许 AI 改写成它认为更好的做法。\n"
-                            "和上面的开关冲突时以你写的为准，AI 会在中文说明里告诉你覆盖了哪一项。\n"
-                            "留空＝全部由 AI 决定。"),
-                io.String.Input(
-                    "台词", multiline=True, default="", **adv,
-                    placeholder="留空＝无对白。写了就自动按「我来写」处理。\n多镜头可以写「第1个镜头：……」",
-                    tooltip="写了台词才会启用官方对白规则：说话人 ID、音色设计、口型同步、"
-                            "中文一秒约 3~4 字的时长校验。\n"
-                            "留空时 AI 按场景判断——有交流对象、时间够说完、"
-                            "镜头看得见嘴，三条都满足它才会写台词。\n"
-                            "完全不想有人说话，写进「不要出现的东西」。"),
-                io.String.Input(
-                    "不要出现的东西", multiline=True, default="", **adv,
-                    placeholder="留空＝只用默认那套（不要多余肢体、扭曲的手、水印、画面撕裂……）\n"
-                                "写了就在默认之上【追加】，例如：\n不要红色\n不要出现其他人",
-                    tooltip="这里写的是【追加】，不会顶掉默认那套保命约束。"),
                 io.Combo.Input(
                     "思考模式", options=["关闭", "开启"], default="关闭", **adv,
                     tooltip="开启后 AI 先推理再回答，多镜头和复杂要求更稳，但更慢更贵"),
@@ -1151,6 +1535,7 @@ class VideoPromptWriter(io.ComfyNode):
                 io.String.Output(display_name="提示词"),
                 io.String.Output(display_name="中文说明"),
             ],
+            hidden=[io.Hidden.prompt, io.Hidden.unique_id],
         )
 
     # ── 图像对齐指令：官方固定措辞，由节点直接生成，不让 AI 写 ──────────────
@@ -1194,12 +1579,12 @@ class VideoPromptWriter(io.ComfyNode):
         if shot_n > 1:
             per = 时长 / float(shot_n)
             if per < 1.5:
-                w.append("%d 秒切 %d 个镜头，平均每镜只有 %.1f 秒。"
+                w.append("%g 秒切 %d 个镜头，平均每镜只有 %.1f 秒。"
                          "这个长度模型根本来不及把人脸对齐，基本每个镜头都会是另一张脸。"
                          "强烈建议降到 %d 镜以内，或者把时长加到 %d 秒。"
                          % (时长, shot_n, per, max(1, int(时长 // 2)), shot_n * 2))
             elif per < 2.0:
-                w.append("%d 秒切 %d 个镜头，平均每镜 %.1f 秒。"
+                w.append("%g 秒切 %d 个镜头，平均每镜 %.1f 秒。"
                          "镜头短于 2 秒时人脸和服装细节容易在切口处变样，"
                          "降到 %d 镜会稳不少。"
                          % (时长, shot_n, per, max(1, int(时长 // 2))))
@@ -1216,31 +1601,46 @@ class VideoPromptWriter(io.ComfyNode):
                      "建议先只留最重要的那一个，看稳不稳再加。"
                      % (运镜, "和".join(changing)))
         elif 时长 <= 5 and shot_n > 2:
-            w.append("%d 秒的片子切 %d 个镜头偏碎了。短片用 1~2 个镜头把一件事说清楚，"
+            w.append("%g 秒的片子切 %d 个镜头偏碎了。短片用 1~2 个镜头把一件事说清楚，"
                      "通常比多镜头好看。" % (时长, shot_n))
         return w
 
     # ── 拍摄设置 → 指令 ──────────────────────────────────────────────────────
     @classmethod
-    def _shoot_block(cls, spec, 时长, shot_n, 运镜, 光线, 表情, 声音, has_lines):
+    def _shoot_block(cls, spec, 时长, shot_n, 运镜, 光线, 表情, 声音, mode_key=""):
         """把节点上的开关翻译成指令。
 
         选了「交给AI」的项不是放任不管 —— 导演守则里写了判断规则，
         这里只负责说清楚"这一项归你定"。
         """
         multi = spec.get("支持多镜头", False)
+        is_mt = (mode_key == "动作迁移")
         lines = ["【本次拍摄设置】标【必须】的是用户定死的，照做不许改；"
-                 "标【你来定】的是用户交给你的，按导演守则里的规则自己判断。"]
+                 + ("其余带【动作迁移实锚】的项必须 100% 忠实还原 <Video 1> 原片真实画面，严禁自行原创发挥。"
+                    if is_mt
+                    else "标【你来定】的是用户交给你的，按导演守则里的规则自己判断。")]
 
         # ── 分镜 ──
-        if shot_n == 0 and multi:
+        if is_mt:
+            if shot_n == 0 and multi:
+                lines.append("· 分镜【动作迁移实锚】：严格按 <Video 1> 抽帧是否真实发生跨机位硬切决定——"
+                             "只要各格处于同一连续机位（常规情况），全程只写 [Shot 1] 一个镜头且不写时间戳；"
+                             "只有抽帧中真实出现明显镜头硬切时才允许写 [Shot 2]，严禁自己设计切镜。")
+            elif not multi or shot_n <= 1:
+                lines.append("· 分镜【动作迁移锁定】：只有 [Shot 1] 一个连续镜头，不带时间戳，全程不许切，"
+                             "不要出现第二个 [Shot N]。")
+            else:
+                lines.append("· 分镜【必须】：正好 " + str(shot_n) + " 个镜头，不多不少。"
+                             "[Shot 1] 不带时间戳，之后每个写 [Shot N] At MM:SS.mmm, ...，"
+                             "切点严格递增且都落在 " + str(时长) + " 秒之内。")
+        elif shot_n == 0 and multi:
             lines.append("· 分镜【你来定】：几个镜头由你对这一段的设计决定。"
                          "每一次切换都要给观众新的东西（新的表情、新的空间关系、新的视角、新的时间），"
                          "为了「不单调」而切是最糟的理由；一镜到底也是一种设计，同样要有理由。\n"
                          "  官方还有一条：如果只是远近或者角度略微变一下，"
                          "【用运镜，不要切镜头】。\n"
                          "  每个镜头至少 2 秒，"
-                         + str(时长) + " 秒最多排 " + str(max(1, int(时长) // 2)) + " 个。")
+                         + str(时长) + " 秒最多排 " + str(max(1, int(round(float(时长))) // 2)) + " 个。")
         elif not multi or shot_n <= 1:
             lines.append("· 分镜【必须】：只有 [Shot 1] 一个连续镜头，全程不许切，"
                          "不要出现第二个 [Shot N]。")
@@ -1252,12 +1652,19 @@ class VideoPromptWriter(io.ComfyNode):
         # ── 运镜 ──
         n_for_move = shot_n if shot_n > 0 else 0
         if 运镜 == "交给AI":
-            base = ("· 运镜【你来定】：按导演守则先读懂这一段，再设计拍法。"
-                    "动和不动都是选择，都要说得出理由。")
-            if n_for_move != 1:
-                base += ("\n  多镜头时【逐镜设计】，不要全片一个动作，"
-                         "镜头之间要形成节奏。")
-            lines.append(base)
+            if is_mt:
+                lines.append("· 运镜【动作迁移实锚】：严格复刻 <Video 1> 抽帧中的真实机位与运动。"
+                             "请比对抽帧第一格和最后一格的背景边界：若背景视野没有明显推拉摇移，"
+                             "必须写固定机位（如 " + (spec.get("固定写法") or "the camera holds a static shot")
+                             + "），严禁自行编造 pushes in / pulls back / pans / orbits 等原片没有的运镜！"
+                             "只有抽帧首尾确实存在清晰推拉或跟随位移时才如实写出。")
+            else:
+                base = ("· 运镜【你来定】：按导演守则先读懂这一段，再设计拍法。"
+                        "动和不动都是选择，都要说得出理由。")
+                if n_for_move != 1:
+                    base += ("\n  多镜头时【逐镜设计】，不要全片一个动作，"
+                             "镜头之间要形成节奏。")
+                lines.append(base)
         elif 运镜 == "镜头不动":
             still = spec.get("固定写法") or "the camera holds a static shot"
             lines.append("· 运镜【必须】：全片固定机位。每个镜头正文里都要写出一句 "
@@ -1279,9 +1686,14 @@ class VideoPromptWriter(io.ComfyNode):
 
         # ── 光线 ──
         if 光线 == "交给AI":
-            lines.append("· 光线【你来定】：按导演守则里「光」那一条判断。"
-                         "光变必须有光源上的解释，找不到解释就全程不变，"
-                         "在 Light 相关描述结尾写 unchanged throughout。")
+            if is_mt:
+                lines.append("· 光线【动作迁移实锚】：严格还原 <Video 1> 抽帧中周围配角与环境的真实主光方向、"
+                             "冷暖色温与自然暗部灰黑层次；无真实光源变化时结尾写 unchanged throughout。"
+                             "严禁自行编造冷暖色调，严禁写 pitch-black / pure black / jet-black 等死黑词。")
+            else:
+                lines.append("· 光线【你来定】：按导演守则里「光」那一条判断。"
+                             "光变必须有光源上的解释，找不到解释就全程不变，"
+                             "在 Light 相关描述结尾写 unchanged throughout。")
         elif 光线 == "保持不变":
             lines.append("· 光线【必须】：全程不变。不要设计任何光线变化，"
                          "结尾写 unchanged throughout。")
@@ -1293,12 +1705,16 @@ class VideoPromptWriter(io.ComfyNode):
 
         # ── 表情 ──
         if 表情 == "交给AI":
-            lines.append("· 表情【你来定】：人的表情不会无缘无故变，它要么是对画面里"
-                         "发生的事的反应，要么是内心活动浮上来的那一刻。"
-                         "找得到这个触发点，就把转变压在它后面半拍；"
-                         "找不到，就让情绪在一个基调里细微起伏，不要硬转。\n"
-                         "  真要转就写清在第几秒、从什么情绪到什么情绪，"
-                         "并让它在 1 秒内渐变完成，不许瞬间切换。")
+            if is_mt:
+                lines.append("· 表情【动作迁移实锚】：严格跟随 <Video 1> 中原表演者在各时间格里的真实视线、"
+                             "低头/转头、睁闭眼与口部动作节奏，严禁自行编造额外情绪转折。")
+            else:
+                lines.append("· 表情【你来定】：人的表情不会无缘无故变，它要么是对画面里"
+                             "发生的事的反应，要么是内心活动浮上来的那一刻。"
+                             "找得到这个触发点，就把转变压在它后面半拍；"
+                             "找不到，就让情绪在一个基调里细微起伏，不要硬转。\n"
+                             "  真要转就写清在第几秒、从什么情绪到什么情绪，"
+                             "并让它在 1 秒内渐变完成，不许瞬间切换。")
         elif 表情 == "保持不变":
             lines.append("· 表情【必须】：不要设计表情突变。情绪可以细微递进，"
                          "但不许在某一秒切换成另一种情绪。")
@@ -1322,11 +1738,11 @@ class VideoPromptWriter(io.ComfyNode):
 
         # ── 台词 ──
         if spec.get("支持对白", False):
-            if has_lines:
-                lines.append("· 台词【必须】：用户给了台词，原样使用，不许改写、不许翻译、"
-                             "不许增删。安排在能看见嘴的镜头里，按官方规则用 <d> 包好。")
+            if is_mt:
+                lines.append("· 台词【动作迁移锁定】：严禁自行编造任何 <d>...</d> 对白；"
+                             "若画面中出现开口/张嘴/叼物等动作，仅作纯视觉姿态描写。")
             else:
-                secs = max(1, int(时长))
+                secs = max(1, int(round(float(时长))))
                 lines.append(
                     "· 台词【你来定】：这个场景要不要有人说话，你自己判断。\n"
                     "  三个前提缺一个就不要写：\n"
@@ -1339,25 +1755,17 @@ class VideoPromptWriter(io.ComfyNode):
 
         return "\n".join(lines)
 
-    # ── 锁定要求 → 硬约束 ────────────────────────────────────────────────────
-    @classmethod
-    def _locks_block(cls, tpl, text):
-        """用户在「我的具体要求」里写的一整段，原样交给 AI 自己分类。"""
-        if not text:
-            return ""
-        return tpl["视频_锁定要求"] + "\n\n用户写的要求：\n" + text
-
     # ── 组装系统指令 ─────────────────────────────────────────────────────────
     @classmethod
-    def _build_system(cls, tpl, spec, 时长, mode_key, shoot, locks_text, align,
-                      has_lines, neg_text, has_ref_imgs,
-                      声音, style_lock="", align_later=False):
+    def _build_system(cls, tpl, spec, 时长, mode_key, shoot, align,
+                      neg_text, has_ref_imgs,
+                      声音, style_lock="", align_later=False, ms_sys=""):
         if True:
             official = spec.get("用官方格式", False)
             parts = [tpl["视频_导演守则"], spec.get("规范", "")]
 
             if official:
-                if mode_key == "参考素材" and spec.get("全参考格式", False):
+                if mode_key in ("参考素材", "动作迁移") and spec.get("全参考格式", False):
                     parts.append(tpl["视频_全参考格式"])
                 parts.append(tpl["视频_镜头规则"])
                 parts.append(tpl["视频_画面文字"])
@@ -1383,16 +1791,14 @@ class VideoPromptWriter(io.ComfyNode):
             parts.append("时长：本段视频 " + str(时长) + " 秒，"
                          "动作总量要与这个长度匹配，不要安排超出时长的情节。")
             parts.append(shoot)
-            if locks_text:
-                parts.append(locks_text)
+            if ms_sys:
+                parts.append(ms_sys)
 
             if spec.get("支持声音", False) and 声音 != "静音":
                 parts.append(tpl["视频_声景守则"])
                 if 声音 == "再加配乐":
                     parts.append(tpl["视频_配乐守则"])
 
-            if has_lines and spec.get("支持对白", False):
-                parts.append(tpl["视频_对白"])
             if neg_text:
                 parts.append(tpl["视频_负面写法"])
 
@@ -1406,9 +1812,8 @@ class VideoPromptWriter(io.ComfyNode):
     @classmethod
     def execute(cls, 你的想法, 目标模型, 视频时长, 分镜, 运镜, 光线, 表情, 声音,
             风格预设, 服务商, 模型, 创意度, 每次运行,
-            首帧图=None, 尾帧图=None, 参考图=None, 上一段结尾=None, 锁定设定="",
-            我的具体要求="", 台词="", 不要出现的东西="",
-            思考模式="关闭", API密钥="", 代理地址="", 详细日志="关闭"):
+            首帧图=None, 尾帧图=None, 参考图=None, 源视频=None,
+            思考模式="关闭", API密钥="", 代理地址="", 详细日志="关闭", **_ignored):
 
         log = Log(verbose=(详细日志 == "开启"))
         tpl = load_video_templates()
@@ -1416,16 +1821,6 @@ class VideoPromptWriter(io.ComfyNode):
         spec = specs.get(目标模型) or next(iter(specs.values()), {})
 
         idea = (你的想法 or "").strip()
-        # 台词：写了就一定说（并启用官方对白规则），留空就让 AI 自己判断要不要有人开口。
-        lines_txt = (台词 or "").strip()
-        # ⚠ 老工作流迁移：以前「台词」上面有个「台词模式」下拉（不要台词/交给AI/我来写）。
-        #   删掉下拉之后，ComfyUI 会按位置把旧的下拉值塞进这个文本框，
-        #   于是提示词里真的出现了 <d>交给AI</d>。这几个词不可能是真台词，拦掉。
-        旧值残留 = ""
-        if lines_txt in ("交给AI", "不要台词", "我来写"):
-            旧值残留 = lines_txt
-            lines_txt = ""
-
 
         # ── 参考图：走官方 io.Autogrow，execute 里拿到的是 {输入名: 图} 字典 ──
         #   名字形如「参考图1」「参考图2」，编号要抠出来，因为它直接对应
@@ -1438,6 +1833,13 @@ class VideoPromptWriter(io.ComfyNode):
             ref_imgs.append((int(digits) if digits else len(ref_imgs) + 1, im))
         ref_imgs.sort(key=lambda kv: kv[0])
 
+        has_video = 源视频 is not None
+        if has_video and (首帧图 is not None or 尾帧图 is not None):
+            msg = ("「源视频」不能和「首帧图」／「尾帧图」同时使用。\n"
+                   "动作迁移（视频编辑）和首尾帧生视频是两种互斥模式，请断开一边再跑。")
+            write_error_log(msg)
+            raise RuntimeError(msg)
+
         # ── 判定模式。参考素材与首／尾帧互斥，这是官方规定，不是我加的限制 ──
         if ref_imgs and (首帧图 is not None or 尾帧图 is not None):
             msg = ("「参考图」不能和「首帧图」／「尾帧图」同时使用。\n"
@@ -1446,7 +1848,10 @@ class VideoPromptWriter(io.ComfyNode):
             write_error_log(msg)
             raise RuntimeError(msg)
 
-        if ref_imgs:
+        if has_video:
+            images = list(ref_imgs)
+            mode_key, mode_name = "动作迁移", "动作迁移（视频编辑）"
+        elif ref_imgs:
             images = list(ref_imgs)
             mode_key, mode_name = "参考素材", "参考素材生视频"
         elif 首帧图 is not None and 尾帧图 is not None:
@@ -1461,18 +1866,34 @@ class VideoPromptWriter(io.ComfyNode):
         else:
             images = []
             mode_key, mode_name = "文生视频", "文生视频"
-        prev = 上一段结尾
-        if prev is not None and 首帧图 is not None:
-            msg = ("「上一段结尾」不能和「首帧图」同时使用。\n"
-                   "首帧图本身就是本段的开头；要接续上一段，就把上一段的最后一帧接到「上一段结尾」，"
-                   "首帧图断开。")
-            write_error_log(msg)
-            raise RuntimeError(msg)
-        has_image = bool(images) or prev is not None
 
-        lock_text = (锁定设定 or "").strip()
-        lock_defs, lock_style = _parse_lock(lock_text)
-        use_lock = bool(lock_defs or lock_style) and mode_key == "参考素材" and 每次运行 != "直通"
+        # ── 多段上下游关联检测（仅在存在 H3MultiSegmentInput 且总段数 >= 2 时启用，单段 100% 旁路） ──
+        hd = getattr(cls, "hidden", None)
+        p_dict = getattr(hd, "prompt", None) if hd is not None else None
+        uid = getattr(hd, "unique_id", None) if hd is not None else None
+        ms_ctx = _detect_multiseg_context(p_dict, uid)
+        prev_prompts = _collect_prev_prompts(ms_ctx["mem_id"], ms_ctx["seg"]) if ms_ctx else []
+
+        prev = None
+        auto_prev_used = False
+        if not has_video and 首帧图 is None and ms_ctx and ms_ctx["seg"] >= 2 and ms_ctx["join"] != "硬切" and ms_ctx.get("prev_tail_video_path"):
+            auto_prev = _extract_video_last_frame(ms_ctx["prev_tail_video_path"])
+            if auto_prev is not None:
+                prev = auto_prev
+                auto_prev_used = True
+        has_image = bool(images) or prev is not None or has_video
+
+        v_frames = int(源视频.shape[0]) if has_video and hasattr(源视频, "shape") else 0
+        if v_frames > 0:
+            eff_dur = round(v_frames / 24.0, 2)
+            dur_note = f"（自动按源视频 {v_frames} 帧换算）"
+        elif ms_ctx and int(ms_ctx.get("seg_frames") or 0) > 0:
+            sf = int(ms_ctx["seg_frames"])
+            eff_dur = round(sf / 24.0, 2)
+            dur_note = f"（自动按本段 {sf} 帧换算）"
+        else:
+            eff_dur = 视频时长 if 视频时长 and 视频时长 > 0 else 5
+            dur_note = "" if 视频时长 and 视频时长 > 0 else "（无帧数来源，按默认 5 秒）"
 
         # 直通：不调 AI，把「你的想法」原样当提示词输出，只做格式自检。
         # 用于手改提示词后重跑、或复用之前写好的一条，不花调用次数。
@@ -1518,8 +1939,16 @@ class VideoPromptWriter(io.ComfyNode):
         if prev is not None and not 直通:
             b64, o, n = img_to_b64(prev)
             img_b64.append(("上一段结尾（只给你看，不是参考图，不要写成 <Picture N>）", b64))
-            img_info.append("上一段结尾 " + str(o[0]) + "×" + str(o[1])
+            img_info.append(("自动读取上一段尾帧 " if auto_prev_used else "上一段结尾 ")
+                            + str(o[0]) + "×" + str(o[1])
                             + ("" if o == n else "→" + str(n[0]) + "×" + str(n[1])))
+        if has_video and not 直通:
+            ms_head = ms_ctx["head"] if (ms_ctx and ms_ctx["seg"] >= 2 and ms_ctx["join"] != "硬切") else 0
+            g_b64, v_n, v_orig, v_grid_wh, v_idx = _video_to_grid_b64(源视频, head_frames=ms_head, fps=24.0)
+            g_lbl = (f"源视频分段抽帧总览（<Video 1>，共 {v_n} 帧，按时间先后从左到右、从上到下共 {len(v_idx)} 格，"
+                     "只用于看清动作/机位/光影/场景/配角，不占 <Picture N> 编号）")
+            img_b64.append((g_lbl, g_b64))
+            img_info.append(f"源视频 {v_orig[0]}×{v_orig[1]}×{v_n}帧→拼图{v_grid_wh[0]}×{v_grid_wh[1]}")
         # 请求体大小要打出来。图片走 base64，体积直接决定这次请求能不能走通代理：
         # 太大了对端会在读完之前就掐断连接（RemoteDisconnected / SSL EOF），
         # 看着像"网络坏了"，其实刷新模型列表那种小请求照样通。
@@ -1529,8 +1958,6 @@ class VideoPromptWriter(io.ComfyNode):
         ignored = []
         if 声音 != "静音" and not spec.get("支持声音", False):
             ignored.append("声音")
-        if lines_txt and not spec.get("支持对白", False):
-            ignored.append("台词")
         # 分镜现在是数字：0 = 交给AI，1~10 = 指定。
         # 首尾帧／尾帧两种模式例外：官方对齐指令要写死「最后一个镜头是第几个」，
         # 这一行必须在发请求之前生成好，等不到 AI 的决定，所以这两种模式下 0 按 1 处理。
@@ -1556,31 +1983,22 @@ class VideoPromptWriter(io.ComfyNode):
         # 时长是否在目标模型支持的范围内
         dur_lo, dur_hi = spec.get("时长下限"), spec.get("时长上限")
         dur_bad = ""
-        if dur_lo and 视频时长 < dur_lo:
-            dur_bad = ("时长 " + str(视频时长) + " 秒低于 " + 目标模型 + " 支持的下限 "
+        if dur_lo and eff_dur < dur_lo:
+            dur_bad = ("时长 " + f"{eff_dur:g}" + " 秒低于 " + 目标模型 + " 支持的下限 "
                        + str(dur_lo) + " 秒")
-        elif dur_hi and 视频时长 > dur_hi:
-            dur_bad = ("时长 " + str(视频时长) + " 秒超出 " + 目标模型 + " 支持的上限 "
+        elif dur_hi and eff_dur > dur_hi:
+            dur_bad = ("时长 " + f"{eff_dur:g}" + " 秒超出 " + 目标模型 + " 支持的上限 "
                        + str(dur_hi) + " 秒")
 
         # 稳定性提醒：不记账，直接算出具体数字说人话
-        warns = cls._sanity_warnings(视频时长, shot_n, 运镜, 光线, 表情, dur_bad,
+        warns = cls._sanity_warnings(eff_dur, shot_n, 运镜, 光线, 表情, dur_bad,
                                      目标模型, dur_lo, dur_hi)
 
-        # 用户钉死的要求：现在就一个框，AI 自己分类
-        locks_text = ""
-        my_req = (我的具体要求 or "").strip()
-        if my_req:
-            locks_text = cls._locks_block(tpl, my_req)
-
-        # 负面：默认那套保命约束永远在，用户写的是【追加】
+        # 负面：默认那套保命约束静默生效（不占界面）
         neg_text = tpl["视频_负面默认"]
-        extra_neg = (不要出现的东西 or "").strip()
-        if extra_neg:
-            neg_text += "\n另外，用户特别指明不要出现：" + extra_neg
 
-        shoot = cls._shoot_block(spec, 视频时长, shot_n, 运镜, 光线, 表情, 声音,
-                                 bool(lines_txt))
+        shoot = cls._shoot_block(spec, eff_dur, shot_n, 运镜, 光线, 表情, 声音,
+                                 mode_key=mode_key)
         if not spec.get("用官方格式", False):
             align = ""
         elif align_later:
@@ -1588,35 +2006,46 @@ class VideoPromptWriter(io.ComfyNode):
             # 让 AI 自己写的话，官方固定措辞抄错了只能靠自检警告，不如不让它碰。
             align = ""
         else:
-            align = cls._align_line(mode_key, 视频时长, shot_n)
+            align = cls._align_line(mode_key, eff_dur, shot_n)
+
+        ms_sys = ""
+        if ms_ctx:
+            ms_tpl = tpl.get("视频_多段互通", VIDEO_TEMPLATES["视频_多段互通"])
+            ms_sys = ms_tpl.format(
+                total=ms_ctx["total"],
+                seg=ms_ctx["seg"],
+                join=ms_ctx["join"],
+                seg_extra=ms_ctx["seg_extra"],
+            ).strip()
 
         preset_cfg = tpl.get(STYLE_PRESET_KEY, {}).get(风格预设) or {}
         style_lock = str(preset_cfg.get("约束", "")).strip()
         system = cls._build_system(
-            tpl, spec, 视频时长, mode_key, shoot, locks_text, align,
-            bool(lines_txt), neg_text, bool(ref_imgs),
-            声音, style_lock, align_later,
+            tpl, spec, eff_dur, mode_key, shoot, align,
+            neg_text, bool(ref_imgs),
+            声音, style_lock, align_later, ms_sys,
         )
         if prev is not None:
             system += "\n\n" + tpl.get("视频_接续上一段", VIDEO_TEMPLATES["视频_接续上一段"])
-        if use_lock:
-            system += ("\n\n" + tpl.get("视频_锁定设定", VIDEO_TEMPLATES["视频_锁定设定"])
-                       + "\n\n锁定内容：\n" + "\n".join(lock_defs)
-                       + ("\n" + lock_style if lock_style else ""))
         if 每次运行 == "随机":
-            system += ("\n\n补充：请给出与上次不同的具体方案，紧扣用户原意和上面的拍摄设置，"
-                       "但在景别、构图、光线方向、环境细节上换一种处理方式。")
+            if mode_key == "动作迁移":
+                system += ("\n\n补充：本次为重新生成，请在 100% 忠实于参考图外貌穿搭以及 <Video 1> 真实动作、"
+                           "真实固定或运动机位、真实光影色温与配角站位的前提下，重新核对细节并优化英文措辞准确度，"
+                           "【严禁】改动原片的景别、构图、光线方向或环境细节。")
+            else:
+                system += ("\n\n补充：请给出与上次不同的具体方案，紧扣用户原意和上面的拍摄设置，"
+                           "但在景别、构图、光线方向、环境细节上换一种处理方式。")
 
         # 用户消息
         user_parts = []
         if idea:
             user_parts.append("用户想要：" + idea)
+        elif has_video:
+            user_parts.append("用户没有额外写文字要求，请对照参考图与「源视频分段抽帧总览（<Video 1>）」完成本段动作迁移替换。")
         elif has_image:
             user_parts.append("用户没有写文字要求，请根据图片自行设计这段视频。")
         elif ref_imgs:
             user_parts.append("用户没有写文字要求，请根据参考图自行设计这段视频。")
-        if lines_txt:
-            user_parts.append("本段台词（原文保留，不要翻译）：\n" + lines_txt)
         if ref_imgs:
             user_parts.append("本次接入了 " + str(len(ref_imgs)) + " 张参考图，编号依次为 "
                               + "、".join("参考图" + str(i) for i, _ in ref_imgs)
@@ -1626,9 +2055,26 @@ class VideoPromptWriter(io.ComfyNode):
                               "⚠ 如果你实际上看不到这些图片，不要凭空编造外貌、服装或场景，"
                               "直接只回复一行 IMAGES_NOT_VISIBLE 然后停止。"
                               "编造的描述会让用户白跑一次视频生成，比报错严重得多。")
+        if has_video:
+            user_parts.append(
+                "本次接入了「源视频（<Video 1>）」的逐帧总览拼图。请按时间网格顺序看清这段视频里的真实动作、"
+                "人物转身/背身朝向、机位景别、舞台灯光色温、阴影以及所有其他人物站位。\n"
+                "⚠ 严禁把 <Video 1> 中原表演者即将被替换的旧衣服、旧鞋、旧发型写进提示词里！"
+            )
         if prev is not None:
             user_parts.append("另外接入了一张「上一段结尾」，是上一段视频实际的最后一帧。"
                               "本段从这个画面接着拍，按系统指令里「接续上一段」的规则写。")
+        if ms_ctx:
+            user_parts.append(
+                f"【多段总览提醒】你正在编写整条 {ms_ctx['total']} 段视频中的第 {ms_ctx['seg']}/{ms_ctx['total']} 段"
+                f"（与上一段衔接={ms_ctx['join']}）。"
+            )
+            if prev_prompts:
+                ref_blocks = [f"[第 {p_seg} 段定稿提示词]：\n{p_txt}" for p_seg, p_txt in prev_prompts]
+                user_parts.append(
+                    "【前序已定稿提示词（仅供「同物同词」词表对照；动作、朝向、机位、新出场人物与真实变化请按本段实际画面/大纲实写，绝不照搬过时动作）】\n\n"
+                    + "\n\n".join(ref_blocks)
+                )
         if neg_text:
             user_parts.append("不希望出现的内容：\n" + neg_text)
         user_msg = "\n\n".join(user_parts)
@@ -1638,7 +2084,7 @@ class VideoPromptWriter(io.ComfyNode):
         head = ("目标模型：" + 目标模型 + "　模式：" + mode_name + "\n"
                 + "服务商：" + 服务商 + "　模型：" + model_show
                 + ("（手动指定）" if 模型.strip() else "（推荐）") + "\n"
-                + "时长：" + str(视频时长) + " 秒　分镜："
+                + "时长：" + f"{eff_dur:g} 秒{dur_note}　分镜："
                 + ("交给AI" if shot_n == 0 else str(shot_n) + " 镜")
                 + "　运镜：" + 运镜 + "　光线：" + 光线
                 + "　表情：" + 表情 + "　声音：" + 声音 + "\n"
@@ -1648,14 +2094,8 @@ class VideoPromptWriter(io.ComfyNode):
         if 风格预设 and 风格预设 != "不使用":
             head += "　风格：" + 风格预设
         extras = []
-        if my_req:
-            extras.append("我的具体要求")
-        if spec.get("支持对白", False):
-            extras.append("台词（用户写的）" if lines_txt else "台词（AI判断）")
-        if extra_neg:
-            extras.append("追加负面")
-        if use_lock:
-            extras.append("锁定设定")
+        if spec.get("支持对白", False) and mode_key != "动作迁移":
+            extras.append("台词（AI判断）")
         if extras:
             head += "\n启用：" + "、".join(extras)
         if has_image and 直通:
@@ -1688,11 +2128,39 @@ class VideoPromptWriter(io.ComfyNode):
         # 不做成参数——用户不该为这种事操心。
         timeout_s = 90 + 30 * len(img_b64)
 
-        # 调用。超时属于"网络不行"，重试同样会超时，所以只多试一次就收手，
-        # 不让用户干等三轮（90×3＝四分半）。其它错误照常重试三次。
+        cache_key = ""
+        cache_hit = False
+        if 每次运行 == "固定" and not 直通:
+            cache_obj = {
+                "v": 1,
+                "prov": 服务商,
+                "model": (模型.strip() or cfg.get("model", "")),
+                "think": (思考模式 == "开启"),
+                "temp": temperature,
+                "sys": system,
+                "usr": user_msg,
+                "imgs": [
+                    (str(lbl), hashlib.sha1(b64.encode("ascii")).hexdigest())
+                    for lbl, b64 in img_b64
+                ],
+            }
+            cache_key = hashlib.sha1(
+                json.dumps(cache_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:24]
+
         last_err, prompt, zh, used, usage = None, "", "", model_show, {}
+        parse_err_final = ""
+        if cache_key:
+            cached = _load_fixed_cache(cache_key)
+            if cached:
+                prompt = str(cached.get("prompt") or "")
+                zh = str(cached.get("zh") or "")
+                used = str(cached.get("used") or model_show)
+                cache_hit = True
+                log.add("→ 命中本地固定缓存，0 秒直出（未调用 API）")
+
         timeouts = 0
-        for attempt in ([] if 直通 else range(3)):
+        for attempt in ([] if (直通 or cache_hit) else range(3)):
             try:
                 use_model = 模型.strip() or _fallback_cache.get(服务商, "")
                 try:
@@ -1718,6 +2186,7 @@ class VideoPromptWriter(io.ComfyNode):
                                                timeout_s)
 
                 prompt, zh, parse_err = _parse_prompt_zh(raw)
+                parse_err_final = parse_err
                 if parse_err:
                     if attempt + 1 < 3:
                         log.warn("输出格式不对（" + parse_err + "），正在重试")
@@ -1736,7 +2205,7 @@ class VideoPromptWriter(io.ComfyNode):
                 # ⚠ 台词留空时 AI 可能自己判断要加台词，<d> 里出现中文是合法的，
                 #   所以这个检查只在明确没有台词、且模型要求全英文时才做。
                 has_d_tag = "<d>" in prompt
-                if (spec.get("语言") == "英文" and not lines_txt
+                if (spec.get("语言") == "英文"
                         and not has_d_tag and HAS_CN.search(prompt)):
                     if attempt == 0:
                         system += ("\n\nIMPORTANT: The prompt field MUST be in English only. "
@@ -1791,7 +2260,7 @@ class VideoPromptWriter(io.ComfyNode):
         # 不是所有模型都能看图，而看不到图的模型【不会报错】——它会编一套
         # 外貌和场景出来，读着煞有介事，实际跟参考图毫无关系。用户拿去跑视频
         # 才发现不对，白烧一次生成。所以这里宁可报错，也不能把编的东西交出去。
-        if has_image and not 直通:
+        if has_image and not 直通 and not cache_hit:
             blind = [
                 "IMAGES_NOT_VISIBLE",
                 "reference images were not visible", "images were not visible",
@@ -1819,29 +2288,35 @@ class VideoPromptWriter(io.ComfyNode):
         # ── 补上对齐指令：尾帧模式把镜头数交给 AI 时走这条 ──
         # AI 已经按内容定好了镜头数，现在数出来，由节点生成那行官方措辞贴到最前面。
         # 措辞不经 AI 的手，保证一个字都不错。
-        if align_later and prompt:
+        if align_later and not cache_hit and prompt:
             import re as _re2
             _nums = {int(m) for m in _re2.findall(r"\[Shot\s*(\d+)\]", prompt)}
             _last = max(_nums) if _nums else 1
             # AI 要是没忍住自己写了一行，先去掉，避免重复
             _body = _re2.sub(r"^\s*How the reference pictures align[^\n]*\n+", "",
                              prompt, count=1)
-            align = cls._align_line(mode_key, 视频时长, _last)
+            align = cls._align_line(mode_key, eff_dur, _last)
             prompt = align + "\n\n" + _body.lstrip()
             shot_n = _last          # 让后面的自检按实际镜头数来，不再误报
             log.add("→ 已补上官方对齐指令（AI 定了 " + str(_last) + " 个镜头）")
 
-        lock_done, lock_fail = [], []
-        if use_lock and prompt:
-            prompt, lock_done, lock_fail = _apply_lock(prompt, lock_defs, lock_style)
-            if lock_done:
-                log.add("→ 已按锁定设定原样替换：" + "、".join(lock_done))
-            for f in lock_fail:
-                log.warn("锁定设定没替换上：" + f)
+        def _normalize_mt_header(p_txt):
+            if not p_txt or mode_key != "动作迁移":
+                return p_txt
+            s = p_txt.lstrip()
+            if (spec.get("用官方格式", False) and spec.get("全参考格式", False)
+                    and "subject_definitions:" in s and not s.startswith("motion_transfer:")):
+                s = "motion_transfer:\n" + s
+            s = re.sub(r"\b(?:pitch|pure|jet)[-\s]+black\b", "dark", s, flags=re.I)
+            s = re.sub(r"\bdeep\s+black\s+void\b", "dark background", s, flags=re.I)
+            return s
+
+        if not 直通 and not cache_hit:
+            prompt = _normalize_mt_header(prompt)
 
         直通问题 = []
 
-        # 事后自检。发现【硬错误】（镜头数不符）时自己补跑一次 ——
+        # 事后自检。发现【硬错误】（镜头数不符 / 动作迁移漏词）时自己补跑一次 ——
         # 以前这里只打一句"你可以重跑一次"，但用户人不一定在旁边看着。
         def _selfcheck(prompt):
             hard_err = ""
@@ -1859,9 +2334,11 @@ class VideoPromptWriter(io.ComfyNode):
                     log.warn(_m + "。" + ("请补上这一行：\n" + align if 直通 else "建议重跑一次。"))
                     if 直通:
                         直通问题.append(_m + "。应该是：" + align)
-                if mode_key == "参考素材":
+                if mode_key in ("参考素材", "动作迁移") and spec.get("全参考格式", False):
                     need = ["subject_definitions", "summary", "retention_analysis",
                             "detailed_description", "overall_soundscape", "non_diegetic_music"]
+                    if mode_key == "动作迁移":
+                        need = ["motion_transfer:"] + need
                 else:
                     need = ["integrated_multimodal_description", "overall_soundscape",
                             "non_diegetic_music"]
@@ -1871,11 +2348,16 @@ class VideoPromptWriter(io.ComfyNode):
                              + ("。" if 直通 else "，建议重跑一次。"))
                     if 直通:
                         直通问题.append("官方字段缺失：" + "、".join(miss))
-                if mode_key == "参考素材":
+                if mode_key == "动作迁移" and not 直通 and not hard_err:
+                    if _re.search(r"\b(as the guide specifies|per the guide|restyled to match the guide)\b", prompt, _re.I):
+                        hard_err = "正文出现了把源视频旧衣服/旧发型写回给新主角的禁用表达（as the guide specifies / restyle）"
+                if mode_key in ("参考素材", "动作迁移") and spec.get("全参考格式", False):
                     head_txt = prompt.split("detailed_description", 1)[0]
-                    used = set(_re.findall(r"<(Subject|Picture|Video|Audio)\s*(\d+)>", prompt))
+                    used_tags = set(_re.findall(r"<(Subject|Picture|Video|Audio)\s*(\d+)>", prompt))
                     defined = set(_re.findall(r"<(Subject|Picture|Video|Audio)\s*(\d+)>", head_txt))
-                    undef = sorted(used - defined)
+                    if mode_key == "动作迁移":
+                        defined.add(("Video", "1"))
+                    undef = sorted(used_tags - defined)
                     if undef:
                         log.warn("正文用到了没在 subject_definitions 里定义的标签："
                                  + "、".join("<" + a + " " + b + ">" for a, b in undef)
@@ -1890,7 +2372,8 @@ class VideoPromptWriter(io.ComfyNode):
 
             return hard_err
 
-        hard_err = _selfcheck(prompt)
+        hard_err = "" if cache_hit else _selfcheck(prompt)
+        final_hard_err = hard_err
         if hard_err and 直通:
             # 直通没有"重跑"可言，提示词是你手写的。把问题摆出来，由你决定改不改。
             log.warn("自检：" + hard_err)
@@ -1898,51 +2381,61 @@ class VideoPromptWriter(io.ComfyNode):
         elif hard_err:
             log.warn(hard_err + "，正在自动重跑一次")
             try:
-                fix = system + ("\n\n⚠ 上一次的输出" + hard_err
-                                + "。重写一遍，镜头数必须正好是 " + str(shot_n)
-                                + " 个，不多不少。")
+                fix_tail = (
+                    "重写一遍，镜头数必须正好是 " + str(shot_n) + " 个，不多不少。"
+                    if ("镜头数不符" in hard_err and shot_n)
+                    else "请严格修正上述违规之处并重写一遍，绝对禁止让 <Subject N> 穿回源片旧衣服。"
+                )
+                fix = system + "\n\n⚠ 上一次的输出" + hard_err + "。" + fix_tail
                 raw2, used2, usage2 = call_ai(服务商, used, key, fix, user_msg,
                                               temperature, 代理地址,
                                               (img_b64 or None), 思考模式 == "开启",
                                               log, timeout_s)
                 p2, z2, e2 = _parse_prompt_zh(raw2)
-                if use_lock and p2:
-                    p2, _, _ = _apply_lock(p2, lock_defs, lock_style)
+                p2 = _normalize_mt_header(p2)
                 if not e2 and not _selfcheck(p2):
                     prompt, zh, usage = p2, z2, (usage2 or usage)
-                    log.add("✓ 重跑后镜头数正确")
+                    parse_err_final = ""
+                    final_hard_err = ""
+                    log.add("✓ 重跑后自检通过")
                 else:
-                    log.warn("重跑后仍不对，按第一次的结果输出。"
-                             "可以把「分镜」直接改成实际写出的个数。")
+                    log.warn("重跑后仍不对，按第一次的结果输出。")
             except Exception as _e:
                 log.warn("重跑失败（" + str(_e)[:60] + "），按第一次的结果输出")
 
+        if cache_key and not 直通 and not cache_hit and prompt and not parse_err_final and not final_hard_err:
+            try:
+                _save_fixed_cache(cache_key, {"prompt": prompt, "zh": zh, "used": used})
+            except Exception as _ce:
+                log.warn("固定缓存写入失败：" + str(_ce)[:80])
+
+        if ms_ctx and prompt:
+            try:
+                _save_prompt_memory(
+                    ms_ctx["mem_id"], ms_ctx["seg"], prompt,
+                    meta={"mode": ms_ctx["mode"], "total": ms_ctx["total"], "task": ms_ctx["task"]},
+                )
+                log.add(f"→ 已写入多段记忆：{ms_ctx['mem_id']} 第 {ms_ctx['seg']}/{ms_ctx['total']} 段")
+            except Exception as _me:
+                log.warn("多段提示词记忆写入失败：" + str(_me)[:80])
+
         # 节点自己算出来的提醒，附到中文说明末尾 —— 用户只看输出不看日志时也能看到
         notes = list(warns)
-        if mode_key == "参考素材" and not 直通 and prompt:
-            if use_lock:
-                if lock_done:
-                    notes.append("已按「锁定设定」原样替换了" + "、".join(lock_done)
-                                 + "。上面完整译文里这两处是 AI 原来写的，以提示词里的锁定版本为准。")
-                for f in lock_fail:
-                    notes.append("锁定设定没替换上：" + f + "。这一段的人物定义和风格句是 AI 自己写的。")
+        if cache_hit:
+            notes.append("固定缓存命中：输入与画面指纹未变，已从本地磁盘缓存 0 秒直出（未重复扣费；想重刷请切「随机」或修改文字）。")
+        if ms_ctx and prompt:
+            if ms_ctx["seg"] == 1:
+                notes.append(f"多段互通（第 1/{ms_ctx['total']} 段）：已将本段定稿词存入任务记忆，第 2~{ms_ctx['total']} 段将自动对照沿用不变的词表并实锚本段新画面。")
             else:
-                blk = _extract_lock(prompt)
-                if blk:
-                    zh = (zh + "\n\n" if zh else "") + (
-                        "—— 锁定设定（拍连续故事时，复制到「锁定设定」框，后面每段都会原样沿用）——\n"
-                        + blk)
-        elif lock_text and mode_key != "参考素材":
-            notes.append("「锁定设定」只对参考图模式有效，这次是" + mode_name + "，没有用上。")
+                prev_lbl = "、".join(f"第{i}段" for i, _ in prev_prompts) or "无前段记录"
+                notes.append(f"多段互通（第 {ms_ctx['seg']}/{ms_ctx['total']} 段）：已自动对照参考【{prev_lbl}】"
+                             + ("并自动提取上一段尾帧" if auto_prev_used else "")
+                             + "，同时已将本段定稿词更新进任务记忆。")
         if 直通:
             if 直通问题:
                 notes = ["【直通自检】" + x for x in 直通问题] + notes
             else:
                 notes.insert(0, "【直通自检】格式检查通过，没发现问题。")
-        if 旧值残留:
-            notes.append("「台词」框里是「" + 旧值残留 + "」——这是旧版本遗留的下拉值，"
-                         "不是台词，已自动忽略。建议删掉这个节点重新拖一个，"
-                         "否则别的输入项也可能串位。")
         if 分镜_降级:
             notes.append(分镜_降级)
         if ignored:
@@ -1972,7 +2465,37 @@ class VideoPromptWriter(io.ComfyNode):
     def fingerprint_inputs(cls, **kwargs):
         if kwargs.get("每次运行") == "随机":
             return __import__("time").time_ns()
-        return json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+
+        def _norm(v):
+            if hasattr(v, "shape") and hasattr(v, "dtype"):
+                try:
+                    return {"t": list(v.shape), "d": str(v.dtype), "s": float(v.reshape(-1)[:16].float().mean())}
+                except Exception:
+                    return {"t": list(v.shape)}
+            if isinstance(v, dict):
+                return {str(k): _norm(val) for k, val in sorted(v.items())}
+            if isinstance(v, (list, tuple)):
+                return [_norm(x) for x in v]
+            return v
+
+        h = {"k": {k: _norm(v) for k, v in kwargs.items()}}
+        try:
+            hd = getattr(cls, "hidden", None)
+            p_dict = getattr(hd, "prompt", None) if hd is not None else None
+            uid = getattr(hd, "unique_id", None) if hd is not None else None
+            ms_ctx = _detect_multiseg_context(p_dict, uid)
+            if ms_ctx:
+                mem = _load_prompt_memory(ms_ctx["mem_id"])
+                segs_mem = mem.get("segments") or {}
+                prev_ts = {
+                    str(i): (segs_mem.get(str(i)) or {}).get("updated", 0)
+                    for i in (1, ms_ctx["seg"] - 1)
+                    if i >= 1 and str(i) in segs_mem
+                }
+                h["ms"] = {"m": ms_ctx["mem_id"], "s": ms_ctx["seg"], "t": ms_ctx["total"], "pt": prev_ts}
+        except Exception:
+            pass
+        return json.dumps(h, sort_keys=True, ensure_ascii=False, default=str)
 
 
 ensure_video_templates()

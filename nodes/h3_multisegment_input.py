@@ -1218,15 +1218,33 @@ def _pack(layout, singles, pools):
 
 
 # --------------------------------------------------------------------------- 文件读取
+_MEDIA_ANNO_RE = re.compile(r"^(.*?)\s+\[(input|output)\]$", re.IGNORECASE)
+
+
+def _split_media_ref(rel: str) -> tuple[str, str]:
+    """拆分素材引用后缀（如 'foo.png [output]' -> ('foo.png', 'output')；无后缀默认 'input'）。"""
+    s = str(rel or "").replace("\\", "/").strip()
+    src_type = "input"
+    m = _MEDIA_ANNO_RE.match(s)
+    if m:
+        s = m.group(1).strip()
+        src_type = m.group(2).lower()
+    return s.lstrip("/"), src_type
+
+
 def _input_path(rel: str) -> str:
     import folder_paths
 
-    base = os.path.abspath(folder_paths.get_input_directory())
-    full = os.path.abspath(os.path.join(base, rel.replace("/", os.sep)))
+    clean_rel, src_type = _split_media_ref(rel)
+    if not clean_rel:
+        raise TimelineError(f"素材路径无效：{rel}")
+    base_dir = folder_paths.get_output_directory() if src_type == "output" else folder_paths.get_input_directory()
+    base = os.path.realpath(base_dir)
+    full = os.path.realpath(os.path.join(base, clean_rel.replace("/", os.sep)))
     if full != base and not full.startswith(base + os.sep):
-        raise TimelineError(f"素材路径不在 input 目录内，已拒绝：{rel}")
+        raise TimelineError(f"素材路径不在 {src_type} 目录内，已拒绝：{rel}")
     if not os.path.isfile(full):
-        raise TimelineError(f"找不到素材文件：{rel}（应在 ComfyUI 的 input 目录里）")
+        raise TimelineError(f"找不到素材文件：{rel}（应在 ComfyUI 的 {src_type} 目录里）")
     return full
 
 
@@ -1481,8 +1499,9 @@ class H3MultiSegmentInput:
         from server import PromptServer
         inst = PromptServer.instance
         bases = [f"http://127.0.0.1:{getattr(inst, 'port', 8188)}"]
+        wf_obj = (kw.get("extra_pnginfo") or {}).get("workflow")
         data = {"output": prompt, "nodes": nodes, "task": task, "start": start, "total": total, "client_id": getattr(inst, "client_id", None),
-                "workflow": (kw.get("extra_pnginfo") or {}).get("workflow")}
+                "workflow": wf_obj, "workflow_id": wf_obj.get("id") if isinstance(wf_obj, dict) else None}
         res = _submit_all(bases, data)
         if not res.get("ok"):
             raise ValueError("后端自动提交各段失败：" + str(res.get("error")))
@@ -1733,6 +1752,17 @@ class H3MultiSegmentInput:
             if hit is None or hit["index"] != seg - 1:
                 continue
             local = f - hit["story_start"] + int(hit["head"])  # 本段采样是从「起点 - 重叠帧数」开始的
+            h_seg = int(hit["head"])
+            if h_seg > 0:
+                min_gap = min(12, max(0, int(hit["delivered"]) - 5))
+                safe_local = h_seg + min_gap
+                if local < safe_local:
+                    old_f, old_local = f, local
+                    local = safe_local
+                    f = hit["story_start"] + min_gap
+                    _vlog(task, f"🛡 防呆调整：引导点 {k} 原在第 {old_f} 帧（本段第 {old_local} 帧，紧贴上一段衔接区易闪烁），已自动后移到第 {f} 帧（本段第 {local} 帧）", logging.WARNING)
+            while local in used and local + 1 < int(hit["sampled"]):
+                local += 1
             if local in used:
                 _vlog(task, f"引导点 {k}：本段第 {local} 帧已经有引导图了，这一个已忽略。", logging.WARNING)
                 continue
@@ -1905,6 +1935,225 @@ def _submit_all(bases, data):
     return {"ok": True, "task": task, "ids": [p for _s, p in jobs], "segs": [s for s, _p in jobs], "log": h3t_log_path(task)}
 
 
+_MEDIA_EXTS = {
+    "img": {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".avif", ".tiff", ".tif"},
+    "vid": {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"},
+    "aud": {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".wma"},
+}
+_SKIP_MEDIA_DIRS = {"__pycache__", "temp", "tmp", "h3_latent_chain", "h3_tasks", "h3_logs", "片段"}
+_MEDIA_CACHE_LOCK = threading.Lock()
+_IMG_DIM_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+_INPUT_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cache_put(cache: dict, key, value, limit: int = 4000):
+    with _MEDIA_CACHE_LOCK:
+        if len(cache) >= limit:
+            for k in list(cache)[: limit // 2]:
+                cache.pop(k, None)
+        cache[key] = value
+
+
+def _cached_image_dims(full: str, mtime_ns: int, size: int) -> tuple[int, int]:
+    with _MEDIA_CACHE_LOCK:
+        return _IMG_DIM_CACHE.get((full, mtime_ns, size), (0, 0))
+
+
+def _probe_image_dims(full: str, mtime_ns: int, size: int) -> tuple[int, int]:
+    key = (full, mtime_ns, size)
+    with _MEDIA_CACHE_LOCK:
+        cached = _IMG_DIM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dims = (0, 0)
+    try:
+        from PIL import Image
+
+        with Image.open(full) as im:
+            w, h = int(im.size[0]), int(im.size[1])
+            try:
+                if im.getexif().get(274) in (5, 6, 7, 8):
+                    w, h = h, w
+            except Exception:
+                pass
+            dims = (w, h)
+    except Exception:
+        dims = (0, 0)
+    _cache_put(_IMG_DIM_CACHE, key, dims)
+    return dims
+
+
+def _scan_media_dir(root_dir: str, source: str, exts: set[str], is_img: bool) -> list[dict]:
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    root = os.path.realpath(root_dir)
+    out: list[dict] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for ent in entries:
+            nm = ent.name
+            if nm.startswith("."):
+                continue
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    if nm not in _SKIP_MEDIA_DIRS:
+                        stack.append(ent.path)
+                    continue
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            low = nm.lower()
+            if low.endswith((".tmp", ".part.mp4", ".mux.mp4")):
+                continue
+            if os.path.splitext(low)[1] not in exts:
+                continue
+            try:
+                st = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            rel = os.path.relpath(ent.path, root).replace(os.sep, "/")
+            sub = os.path.dirname(rel).replace("\\", "/")
+            if is_img:
+                w, h = (
+                    _cached_image_dims(ent.path, int(st.st_mtime_ns), int(st.st_size))
+                    if source == "output"
+                    else _probe_image_dims(ent.path, int(st.st_mtime_ns), int(st.st_size))
+                )
+            else:
+                w, h = (0, 0)
+            out.append({
+                "value": f"{rel} [output]" if source == "output" else rel,
+                "rel": rel,
+                "name": nm,
+                "subfolder": "" if sub == "." else sub,
+                "source": source,
+                "size": int(st.st_size),
+                "mtime": float(st.st_mtime),
+                "w": w,
+                "h": h,
+            })
+    return out
+
+
+def _list_media(kind: str) -> dict:
+    import folder_paths
+
+    k = kind if kind in _MEDIA_EXTS else "img"
+    exts = _MEDIA_EXTS[k]
+    is_img = k == "img"
+    items = _scan_media_dir(folder_paths.get_input_directory(), "input", exts, is_img)
+    items.extend(_scan_media_dir(folder_paths.get_output_directory(), "output", exts, is_img))
+    items.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+    return {"ok": True, "kind": k, "items": items[:2000]}
+
+
+def _file_sha256(full: str, mtime_ns: int, size: int) -> str:
+    key = (full, mtime_ns, size)
+    with _MEDIA_CACHE_LOCK:
+        cached = _INPUT_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with open(full, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    _cache_put(_INPUT_HASH_CACHE, key, digest)
+    return digest
+
+
+def _safe_upload_name(raw_name: str) -> str:
+    nm = os.path.basename(str(raw_name or "").replace("\\", "/").strip())
+    nm = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", nm).strip(". ")
+    return nm or "upload.bin"
+
+
+def _save_dedup_upload(raw_name: str, data: bytes) -> dict:
+    import folder_paths
+    import uuid
+
+    base = os.path.realpath(folder_paths.get_input_directory())
+    os.makedirs(base, exist_ok=True)
+    clean_name = _safe_upload_name(raw_name)
+    size = len(data)
+    digest = hashlib.sha256(data).hexdigest()
+
+    matches: list[str] = []
+    stack = [base]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for ent in entries:
+            nm = ent.name
+            if nm.startswith("."):
+                continue
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    if nm not in _SKIP_MEDIA_DIRS:
+                        stack.append(ent.path)
+                    continue
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+                st = ent.stat(follow_symlinks=False)
+                if int(st.st_size) != size:
+                    continue
+                if _file_sha256(ent.path, int(st.st_mtime_ns), size) == digest:
+                    matches.append(os.path.relpath(ent.path, base).replace(os.sep, "/"))
+            except OSError:
+                continue
+
+    if matches:
+        matches.sort(key=lambda r: (0 if os.path.basename(r) == clean_name else 1, len(r), r))
+        rel = matches[0]
+        sub = os.path.dirname(rel).replace("\\", "/")
+        return {
+            "ok": True,
+            "value": rel,
+            "name": os.path.basename(rel),
+            "subfolder": "" if sub == "." else sub,
+            "reused": True,
+        }
+
+    stem, ext = os.path.splitext(clean_name)
+    target_name = clean_name
+    idx = 1
+    while os.path.exists(os.path.join(base, target_name)):
+        target_name = f"{stem}_{idx}{ext}"
+        idx += 1
+    dest = os.path.join(base, target_name)
+    tmp = os.path.join(base, f".h3tmp_{uuid.uuid4().hex}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    try:
+        st = os.stat(dest)
+        _cache_put(_INPUT_HASH_CACHE, (dest, int(st.st_mtime_ns), int(st.st_size)), digest)
+    except OSError:
+        pass
+    return {"ok": True, "value": target_name, "name": target_name, "subfolder": "", "reused": False}
+
+
 def _register_routes():
     try:
         from aiohttp import web
@@ -1940,6 +2189,34 @@ def _register_routes():
         except Exception:
             pass
         return web.json_response({"ok": True})
+
+    @routes.get("/h3/media")
+    async def h3_media(request):
+        try:
+            kind = str(request.rel_url.query.get("kind", "img")).lower()
+            res = await asyncio.get_running_loop().run_in_executor(None, _list_media, kind)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/media 失败")
+            res = {"ok": False, "error": f"读取素材列表失败：{exc}", "items": []}
+        return web.json_response(res)
+
+    @routes.post("/h3/upload")
+    async def h3_upload(request):
+        try:
+            post = await request.post()
+            field = post.get("file") or post.get("image")
+            if field is None or not hasattr(field, "file"):
+                return web.json_response({"ok": False, "error": "缺少上传文件字段"}, status=400)
+            data = field.file.read()
+            if not data:
+                return web.json_response({"ok": False, "error": "上传文件为空"}, status=400)
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, _save_dedup_upload, getattr(field, "filename", "upload.bin"), data
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/upload 失败")
+            return web.json_response({"ok": False, "error": f"上传失败：{exc}"}, status=500)
 
     inst._h3_routes = True
     return True
@@ -2011,7 +2288,7 @@ def _fit_cover(img, w, h):
         return img
     k = max(w / iw, h / ih)
     nw, nh = max(w, int(round(iw * k))), max(h, int(round(ih * k)))
-    x = F.interpolate(img.permute(0, 3, 1, 2), size=(nh, nw), mode="bilinear", align_corners=False)
+    x = F.interpolate(img.permute(0, 3, 1, 2), size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
     y0, x0 = (nh - h) // 2, (nw - w) // 2
     return x[:, :, y0:y0 + h, x0:x0 + w].permute(0, 2, 3, 1).contiguous()
 
@@ -2031,8 +2308,7 @@ class H3BatchAddGuide:
                 "引导": ("H3_GUIDES", {"tooltip": "接「H3 多段输入」最后一个输出口「引导」。没接或这一段没有引导点就原样放行。"}),
                 "宽度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "tooltip": "0 = 自动按 latent 的尺寸（高宽×16）。填了宽高，就按填的尺寸。引导图和参考视频都保持比例铺满后居中裁切到这个尺寸。"}),
                 "高度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "tooltip": "同上。"}),
-                "参考视频": ("IMAGE", {"tooltip": "接「H3 多段输入」输出的「缩放视频」（开了遮罩时接遮罩那路缩放节点输出的图像）。会作为整段视频引导加进条件：第 1 段、硬切的段从第 0 帧起；复制/图片引导的段，自动去掉开头和上一段重合的那几帧，从重合帧之后开始（这几帧是上一段结尾，不需要引导）。不接就不加。"}),
-                "遮罩": ("MASK", {"tooltip": "（可选，开遮罩换人时用）接和参考视频同一个缩放节点输出的逐帧像素遮罩，人物是白的。接了就先把参考视频里白色区域涂成灰色，再作为整段引导，避免模型照着参考视频把原来的人画回去。只作用于参考视频，不影响引导图。不接 = 和以前一样。"}),
+                "参考视频": ("IMAGE", {"tooltip": "接「H3 多段输入」输出的「原视频 / 缩放视频」。会作为整段视频引导加进条件：第 1 段、硬切的段从第 0 帧起；复制/引导/图片引导的段自动按 17 帧时间网格对齐起点（结尾 0 帧丢失）。不接就不加。"}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -2065,68 +2341,68 @@ class H3BatchAddGuide:
             return None
 
     @staticmethod
-    def _gray_out(frames, mask, head, n, n_all, tk):
-        """用遮罩把参考视频里人物（白色）区域涂成灰色。frames 已裁成 [n,H,W,C]；mask 是整段 [M,h,w] 或单帧。"""
-        import torch
+    def _effective_head_join(ctx, prompt):
+        """识别本段实际的有效重叠帧数 head 与衔接方式 join（兼容自动任务与手动单段读前缀运行）。"""
+        if ctx:
+            if ctx.get("hard_start"):
+                return 0, "硬切"
+            return int(h3t_overlap(prompt, 22, ctx.get("ms_id"))), str(ctx.get("join") or "复制")
+        if isinstance(prompt, dict):
+            for _k, v in h3t_prefix_nodes(prompt):
+                inp = (v.get("inputs") or {}) if isinstance(v, dict) else {}
+                rm = str(inp.get("读取方式") or "")
+                try:
+                    n_read = int(inp.get("读取编号") or 0)
+                except (TypeError, ValueError):
+                    n_read = 0
+                j = str(inp.get("衔接方式") or "")
+                if rm.startswith("手动") and n_read >= 1 and j in ("复制", "引导"):
+                    try:
+                        ov = int(inp.get("重叠帧数") or 22)
+                    except (TypeError, ValueError):
+                        ov = 22
+                    return ov, j
+        return 0, "硬切"
 
-        m = mask
-        if m.ndim == 2:
-            m = m.unsqueeze(0)
-        if m.ndim == 4:  # [B,H,W,1] 之类
-            m = m[..., 0] if m.shape[-1] == 1 else m[:, 0]
-        mc = int(m.shape[0])
-        if mc == 1:
-            m = m.expand(n, -1, -1)
-        elif mc == n_all:
-            m = m[head:head + n]
-        elif mc == n:
-            pass
-        else:
-            raise ValueError(f"[H3 批量添加引导] 遮罩有 {mc} 帧，参考视频有 {n_all} 帧，对不上。"
-                             "请把遮罩和参考视频接到同一个缩放节点的两个输出上。")
-        fh, fw = int(frames.shape[1]), int(frames.shape[2])
-        if tuple(m.shape[1:3]) != (fh, fw):
-            m = _fit_cover(m.unsqueeze(-1).to(frames.dtype), fw, fh)[..., 0]
-            h3t_log(tk, f"    遮罩尺寸和参考视频不同，已按同样方式铺满裁切到 {fw}×{fh}")
-        m = (m.to(device=frames.device, dtype=frames.dtype) > 0.5).to(frames.dtype).unsqueeze(-1)
-        cover = float(m.mean()) * 100.0
-        frames = frames * (1.0 - m) + 0.5 * m
-        h3t_log(tk, f"    已用遮罩把参考视频里人物区域涂成灰色（平均覆盖画面 {cover:.1f}%）")
-        if cover < 0.5:
-            h3t_log(tk, "    ⚠ 遮罩几乎是空的，参考视频里原来的人基本没被抹掉，开遮罩时人物可能换不掉。", logging.WARNING)
-        return torch.clamp(frames, 0.0, 1.0)
-
-    async def _add_clip(self, cls, positive, latent, vae, video, w, h, ctx, prompt, tk, mask=None):
-        """参考视频作为整段视频引导：开头和上一段重合的 head 帧不引导（那是上一段结尾，已锁定），从第 head 帧起放。"""
+    async def _add_clip(self, cls, positive, latent, vae, video, w, h, ctx, prompt, tk):
+        """参考视频作为整段视频引导：有重合帧 head 时，复制/引导向下对齐到 17 帧整块边界 anchor=(head//17)*17；
+        图片引导向上对齐到 ((head+16)//17)*17（完全避开 0..head-1 的上段成品帧引导），
+        保证 3D-VAE 分块与 RoPE (1,4,4,4,4) 时间戳和目标视频 100% 同相重合，且结尾 0 帧丢失。"""
         n_all = int(video.shape[0])
-        head = int(h3t_overlap(prompt, 22, ctx.get("ms_id"))) if (ctx and not ctx["hard_start"]) else 0
+        head, join = self._effective_head_join(ctx, prompt)
+        if head <= 0:
+            anchor = 0
+        elif join == "图片引导":
+            anchor = ((head + 16) // 17) * 17
+        else:
+            anchor = (head // 17) * 17
         total = self._latent_frames(latent)
-        h3t_log(tk, f"  参考视频：共 {n_all} 帧 {tuple(video.shape[1:3])}；本段{'有' if head else '没有'}重合帧 head={head}（{'复制/引导/图片引导的段，开头这些帧是上一段结尾' if head else '第 1 段、硬切或手动运行，不去帧'}）；本段采样共 {total} 帧")
-        frames = video[head:]
+        h3t_log(tk, f"  参考视频：共 {n_all} 帧 {tuple(video.shape[1:3])}；本段{'有' if head else '没有'}重合帧 head={head}（{join}"
+                    f"{f'，17帧相位对齐起点 anchor={anchor}' if head else '，第 1 段、硬切或手动首段运行，不去帧'}）；本段采样共 {total} 帧")
+        frames = video[anchor:]
         if total is not None:
-            frames = frames[:max(0, total - head)]
+            frames = frames[:max(0, total - anchor)]
         n = int(frames.shape[0])
         if n >= 5:
             n = 17 * ((n - 5) // 17) + 5  # 官方节点要求 17k+5 帧
             frames = frames[:n]
         if n < 5:
-            h3t_log(tk, f"  参考视频去掉开头 {head} 帧后只剩 {n} 帧（不足 5 帧），不加整段视频引导。", logging.WARNING)
+            h3t_log(tk, f"  参考视频从第 {anchor} 帧起只剩 {n} 帧（不足 5 帧），不加整段视频引导。", logging.WARNING)
             return positive
         if w > 0 and h > 0:
             frames = _fit_cover(frames, int(w), int(h))
-        if mask is not None:
-            frames = self._gray_out(frames, mask, head, n, n_all, tk)
-        h3t_log(tk, f"  整段视频引导：取参考视频第 {head} 到 {head + n - 1} 帧（共 {n} 帧），放在本段第 {head} 帧；去掉的开头 {head} 帧和结尾 {n_all - head - n} 帧不引导")
-        kw = _guide_kwargs(cls, positive, latent, vae, frames, head)
+        h3t_log(tk, f"  整段视频引导：取参考视频第 {anchor} 到 {anchor + n - 1} 帧（共 {n} 帧），放在本段第 {anchor} 帧；"
+                    f"去掉的开头 {anchor} 帧和结尾 {n_all - anchor - n} 帧不引导")
+        kw = _guide_kwargs(cls, positive, latent, vae, frames, anchor)
         try:
             positive = await _call_node(cls, kw)
         except Exception as exc:
-            raise ValueError(f"[H3 批量添加引导] 添加整段视频引导（第 {head} 帧起，{n} 帧）失败：{exc}") from exc
+            raise ValueError(f"[H3 批量添加引导] 添加整段视频引导（第 {anchor} 帧起，{n} 帧）失败：{exc}") from exc
         h3t_log(tk, f"    添加成功，现在条件锚点位置：{h3t_anchors(positive)}")
         return positive
 
     @h3t_logged("H3 批量添加引导")
-    async def run(self, positive, latent, vae, 引导=None, 宽度=0, 高度=0, 参考视频=None, 遮罩=None, prompt=None, unique_id=None):
+    async def run(self, positive, latent, vae, 引导=None, 宽度=0, 高度=0, 参考视频=None, prompt=None, unique_id=None, **_ignored):
         items = (引导 or {}).get("items") if isinstance(引导, dict) else None
         if 引导 is not None and not isinstance(引导, dict):
             raise ValueError("[H3 批量添加引导]「引导」口接错了：请接「H3 多段输入」最后一个输出口「引导」。")
@@ -2136,30 +2412,63 @@ class H3BatchAddGuide:
         cls = _official_add_guide()
         _ctx = h3t_context(prompt, unique_id)
         _tk = (_ctx or {}).get("task", "")
-        if not (宽度 > 0 and 高度 > 0):
-            sz = self._latent_size(latent)
-            if sz:
-                宽度, 高度 = sz
-                h3t_log(_tk, f"  宽高填 0：自动按 latent 尺寸 {宽度}×{高度} 裁切引导图和参考视频")
-            else:
-                宽度 = 高度 = 0
-        if 遮罩 is not None and 参考视频 is None:
-            h3t_log(_tk, "  接了「遮罩」但没接「参考视频」：遮罩只作用于参考视频，这次不起作用。", logging.WARNING)
+        sz = self._latent_size(latent)
+        if sz and sz[0] > 0 and sz[1] > 0:
+            if (宽度 > 0 or 高度 > 0) and (int(宽度), int(高度)) != sz:
+                h3t_log(_tk, f"  外部传入宽高 {int(宽度)}×{int(高度)} 与潜空间实际尺寸 {sz[0]}×{sz[1]} 不一致，已自动对齐 latent 实际尺寸")
+            elif not (宽度 > 0 and 高度 > 0):
+                h3t_log(_tk, f"  宽高填 0：自动按 latent 尺寸 {sz[0]}×{sz[1]} 裁切引导图和参考视频")
+            宽度, 高度 = sz
+        elif not (宽度 > 0 and 高度 > 0):
+            宽度 = 高度 = 0
         if 参考视频 is not None:
-            positive = await self._add_clip(cls, positive, latent, vae, 参考视频, 宽度, 高度, _ctx, prompt, _tk, mask=遮罩)
+            positive = await self._add_clip(cls, positive, latent, vae, 参考视频, 宽度, 高度, _ctx, prompt, _tk)
+        total = self._latent_frames(latent)
+        head, join = self._effective_head_join(_ctx, prompt)
         h3t_log(_tk, f"  引导共 {len(items)} 个；最大尺寸设置 宽={宽度} 高={高度}（0 表示不缩放）；进来的条件锚点位置：{h3t_anchors(positive)}；潜空间：{h3t_brief(latent)}")
+        seen_frames = set()
         for it in items:
             img = it["image"]
-            h3t_log(_tk, f"  处理引导：第 {it['frame']} 帧，文件={it.get('file', '')}，原图 {h3t_brief(img)}")
+            k_frames = int(img.shape[0])
+            frame = max(0, int(it["frame"]))
+            if k_frames == 1:
+                if head > 0 and join in ("复制", "引导", "图片引导"):
+                    min_safe = head + 12
+                    if (total is None or total > min_safe) and frame < min_safe:
+                        h3t_log(_tk, f"  🛡 防呆调整：单帧引导图 {it.get('file', '')} 原在本段第 {frame} 帧（紧贴前 {head} 帧衔接区），已自动后移到第 {min_safe} 帧", logging.WARNING)
+                        frame = min_safe
+                if total is not None and frame >= total:
+                    old_f = frame
+                    frame = max(0, total - 1)
+                    h3t_log(_tk, f"  ⚠ 引导帧越界修正：第 {old_f} 帧超出本段总帧数 {total}，已钳制到末帧 {frame}", logging.WARNING)
+                while frame in seen_frames and (total is None or frame + 1 < total):
+                    frame += 1
+                seen_frames.add(frame)
+            elif k_frames >= 5:
+                if total is not None:
+                    if frame >= total:
+                        h3t_log(_tk, f"  ⚠ 跳过越界多帧引导（frame={frame} >= 总帧数 {total}，{it.get('file', '')}）", logging.WARNING)
+                        continue
+                    if frame + k_frames > total:
+                        rem = total - frame
+                        if rem < 5:
+                            h3t_log(_tk, f"  ⚠ 跳过尾部不足 5 帧的多帧引导（frame={frame}，剩余 {rem} 帧）", logging.WARNING)
+                            continue
+                        rem = 17 * ((rem - 5) // 17) + 5
+                        h3t_log(_tk, f"  ⚠ 多帧引导从第 {frame} 帧起超出本段长度 {total}，已裁为 {rem} 帧", logging.WARNING)
+                        img = img[:rem]
+                if frame % 17 != 0:
+                    h3t_log(_tk, f"  ⚠ 多帧视频引导起点 frame={frame} 不是 17 的倍数，RoPE 时间相位可能偏移", logging.WARNING)
+            h3t_log(_tk, f"  处理引导：第 {frame} 帧（{img.shape[0]} 帧），文件={it.get('file', '')}，原图 {h3t_brief(img)}")
             if 宽度 > 0 and 高度 > 0:
                 img = _fit_cover(img, int(宽度), int(高度))
                 h3t_log(_tk, f"    已按填满方式裁成 {int(宽度)}×{int(高度)}：{h3t_brief(img)}")
-            kw = _guide_kwargs(cls, positive, latent, vae, img, it["frame"])
+            kw = _guide_kwargs(cls, positive, latent, vae, img, frame)
             try:
                 positive = await _call_node(cls, kw)
             except Exception as exc:
-                raise ValueError(f"[H3 批量添加引导] 添加第 {it['frame']} 帧的引导（{it.get('file', '')}）失败：{exc}") from exc
-            log.info("[H3 批量添加引导] 已在本段第 %s 帧添加引导图 %s", it["frame"], it.get("file", ""))
+                raise ValueError(f"[H3 批量添加引导] 添加第 {frame} 帧的引导（{it.get('file', '')}）失败：{exc}") from exc
+            log.info("[H3 批量添加引导] 已在本段第 %s 帧添加引导图 %s", frame, it.get("file", ""))
             h3t_log(_tk, f"    添加成功，现在条件锚点位置：{h3t_anchors(positive)}")
         return (positive,)
 

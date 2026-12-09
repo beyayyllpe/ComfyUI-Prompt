@@ -272,7 +272,7 @@ def _parse_spec(spec):
 
 
 # H3 编码预设有固定双语标签，不作为脱离上下文的普通选项重新翻译。
-_FIXED_OPTION_WIDGETS = {("MiniMaxH3JointDecode", "编码预设"), ("H3VideoMerge", "编码预设")}
+_FIXED_OPTION_WIDGETS = {("H3VideoMerge", "编码预设")}
 OPTION_RE = re.compile(r"[A-Za-z][A-Za-z0-9 _+\-]*")
 
 
