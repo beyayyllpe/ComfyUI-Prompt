@@ -16,7 +16,7 @@ from _shared import (
     Log, HAS_CN, advice, write_error_log,
     ensure_keys_file, get_all_providers, _provider_names, load_key, load_mt_creds,
     call_ai, fetch_models, pick_fallback, _fallback_cache,
-    img_to_b64, clean_text, parse_zh_en, join_parts, _open_direct,
+    img_to_b64, tensor_fingerprint, clean_text, parse_zh_en, join_parts, _open_direct,
 )
 
 # ─── 模式 & 扩写程度 ────────────────────────────────────────────────────────────
@@ -475,7 +475,8 @@ def load_templates():
     """每次调用都重新读，改完文件不用重启 ComfyUI"""
     tpl = dict(DEFAULT_TEMPLATES)
     try:
-        user = json.load(open(TEMPLATES_FILE, encoding="utf-8"))
+        with open(TEMPLATES_FILE, "r", encoding="utf-8") as f:
+            user = json.load(f)
         for k, v in user.items():
             if isinstance(v, str) and v.strip():
                 tpl[k] = v
@@ -546,16 +547,7 @@ def _build_system(mode, expansion, style_hint, extra_rules, has_image=False, cus
     return "\n".join(parts)
 
 
-# ─── JSON Key 管理 ───────────────────────────────────────────────────────────────
-# ─── 网络 ────────────────────────────────────────────────────────────────────────
-# ─── LLM 调用 ────────────────────────────────────────────────────────────────────
-# ─── 自动切换下线模型 ─────────────────────────────────────────────────────────────
-_SKIP = ("embed", "tts", "audio", "whisper", "dall-e", "image", "imagen", "veo",
-         "moderation", "transcribe", "realtime", "rerank", "speech", "aqa", "sora",
-         "lyria", "vision-exp")
-_FAST = {"flash", "mini", "haiku", "plus", "turbo", "chat"}
-_UNSTABLE = {"preview", "exp", "beta", "test"}
-_fallback_cache: dict = {}
+# ─── 公共能力与降级缓存均直接复用 _shared.py ────────────────────────────────────
 
 # ─── 机器翻译（腾讯 / 百度）────────────────────────────────────────────────────────
 def _tencent_translate(sid, skey, text):
@@ -605,23 +597,7 @@ def _baidu_translate(appid, secret, text):
         raise RuntimeError(f"百度翻译报错 {code}：{_BAIDU_ERR.get(code, d.get('error_msg',''))}")
     return "\n".join(item.get("dst","") for item in d.get("trans_result",[])).strip()
 
-# ─── 日志 ────────────────────────────────────────────────────────────────────────
-import time as _time
 
-HAS_CN = re.compile(r"[\u4e00-\u9fff]")
-
-ERROR_ADVICE = {
-    "HTTP 401": "API Key 错误或已失效，请检查 ai_prompt_keys.json 里的 Key",
-    "HTTP 403": "没有访问权限，可能是 Key 无效、服务未开通或该地区不可用",
-    "HTTP 402": "账户余额不足，请到服务商官网充值",
-    "HTTP 404": "模型不存在或已下线，点“获取模型列表”重新选一个",
-    "HTTP 429": "请求太频繁或超出配额，稍后再试",
-    "HTTP 500": "服务商内部错误，稍后重试即可",
-    "HTTP 503": "服务商暂时不可用，稍后重试即可",
-    "timed out": "连接超时：海外服务商请检查代理，国内服务商请检查网络",
-    "URLError": "网络连接失败：海外服务商请检查代理，国内服务商请检查网络",
-    "Name or service": "域名解析失败，请检查服务器 DNS 设置",
-}
 
 
 # ─── 结果清洗 ────────────────────────────────────────────────────────────────────
@@ -994,7 +970,11 @@ class AIPromptTranslator:
     def IS_CHANGED(cls, **kwargs):
         if kwargs.get("每次运行") == "随机":
             return __import__("time").time_ns()
-        return json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+        norm = {
+            k: (tensor_fingerprint(v) if (hasattr(v, "shape") and hasattr(v, "dtype")) else v)
+            for k, v in kwargs.items()
+        }
+        return json.dumps(norm, sort_keys=True, ensure_ascii=False, default=str)
 
 
 class AIPromptTranslatorCLIP(AIPromptTranslator):
@@ -1068,7 +1048,7 @@ def _startup_summary():
                 a, b = load_mt_creds(name)
                 (ok if (a and b) else no).append(name)
             else:
-                (ok if cfg.get("_key", "").strip() else no).append(name)
+                (ok if load_key(name) else no).append(name)
         msg = "[CustomNodes] 提示词翻译 | 已配置：" + ("、".join(ok) if ok else "无")
         if no:
             msg += " | 未填Key：" + "、".join(no)

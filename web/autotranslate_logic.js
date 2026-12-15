@@ -211,7 +211,7 @@ export const DEFAULT_MENUS = {
 };
 
 // 这些是 FFmpeg 的固定枚举值。标签可读即可，不能改 options.values 或实际选中的值。
-const H3_PRESET_NODES = new Set(["MiniMaxH3JointDecode", "H3VideoMerge"]);
+const H3_PRESET_NODES = new Set(["H3VideoMerge"]);
 const H3_PRESET_LABELS = Object.freeze({
   ultrafast: "最快", superfast: "超快", veryfast: "很快",
   faster: "较快", fast: "快速", medium: "中速", slow: "慢速",

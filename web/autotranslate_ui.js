@@ -40,15 +40,31 @@ function localizerValue(node, name) {
   return node.widgets?.find((w) => w.name === name)?.value;
 }
 
+async function reloadTranslationsAndApply() {
+  try {
+    const resp = await api.fetchApi("/autotranslate/data");
+    const data = await resp.json();
+    state = createState(data, {
+      categories: setting(`${ID}.Categories`, true),
+      menus: setting(`${ID}.Menus`, true),
+    });
+    try { applyRegisteredTypes(state, globalThis.LiteGraph?.registered_node_types); } catch (_) {}
+    try { applyGraph(state, app.rootGraph ?? app.graph); } catch (_) {}
+    app.graph?.setDirtyCanvas?.(true, true);
+  } catch (e) {
+    console.warn(LOG, "热刷新译文失败", e);
+  }
+}
+
 async function openTargetEditor(localizer, target) {
   if (!target) { tell("先右键点击有漏译的节点，选择「设为汉化目标」。"); return; }
   let data;
   try { data = await targetRequest(target.id); }
   catch (error) { tell(error.message, "error"); return; }
   const dialog = element("dialog");
-  Object.assign(dialog.style, {width: "min(720px, 90vw)", maxHeight: "85vh", color: "var(--input-text, #222)", background: "var(--comfy-menu-bg, #fff)", border: "1px solid #888", borderRadius: "10px", padding: "16px"});
+  Object.assign(dialog.style, {width: "min(720px, 90vw)", maxHeight: "85vh", color: "var(--input-text, #e6e6e8)", background: "var(--comfy-menu-bg, #232428)", border: "1px solid #555", borderRadius: "10px", padding: "16px"});
   const title = element("h3", `汉化目标：${target.title}（${target.id}）`);
-  const hint = element("p", "在每条原文下方输入中文，再点「保存手动译文」。空白项不修改；下拉只改显示文字，不改实际值。同类型节点复用译文，刷新后生效。");
+  const hint = element("p", "在每条原文下方输入中文，再点「保存手动译文」。空白项不修改；下拉只改显示文字，不改实际值。保存或 AI 补译后会立即热更新画布节点。");
   const result = element("pre");
   Object.assign(result.style, {whiteSpace: "pre-wrap", overflow: "auto", maxHeight: "160px"});
   result.setAttribute("role", "status");
@@ -77,8 +93,7 @@ async function openTargetEditor(localizer, target) {
     input.value = field.value || "";
     input.placeholder = "在这里填写译文（留空不修改）";
     input.setAttribute("aria-label", `译文：${field.widget || field.key || sections[field.section]} ${field.source}`);
-    input.style.display = "block";
-    input.style.width = "98%";
+    Object.assign(input.style, {display: "block", width: "98%", marginTop: "4px", padding: "5px 7px", background: "var(--comfy-input-bg, #18191d)", color: "var(--input-text, #eee)", border: "1px solid #4c4f58", borderRadius: "5px"});
     row.append(input);
     form.append(row);
     return {field, row, input, status};
@@ -113,7 +128,8 @@ async function openTargetEditor(localizer, target) {
     result.textContent = body.action === "ai" ? "正在翻译，请稍候…" : "正在保存…";
     try {
       const reply = await targetRequest(target.id, body);
-      result.textContent = reply.message + "\n刷新页面后应用译文。";
+      await reloadTranslationsAndApply();
+      result.textContent = reply.message + "\n已立即刷新当前画布译文（无需 F5）。";
       const fresh = await targetRequest(target.id);
       const byField = new Map(fresh.fields.map((f) => [JSON.stringify([f.section, f.key]), f]));
       for (const {field, input} of rows) {
@@ -273,7 +289,14 @@ app.registerExtension({
       if (n) console.info(LOG, `已翻译前端自带节点标题 ${n} 个`);
     } catch (e) { console.warn(LOG, "扫描已注册节点类型失败", e); }
     if (state.opts.menus) installMenuObserver();
-    window.AutoTranslate = { get state() { return state; } };
+    api.addEventListener("executed", (ev) => {
+      const nid = ev?.detail?.node;
+      const g = app.rootGraph ?? app.graph;
+      const n = nid != null ? (g?.getNodeById?.(nid) ?? g?._nodes_by_id?.[nid]) : null;
+      const cls = n?.constructor?.comfyClass || n?.comfyClass || n?.type;
+      if (cls === "NodeLocalizerAI") void reloadTranslationsAndApply();
+    });
+    window.AutoTranslate = { get state() { return state; }, reload: reloadTranslationsAndApply };
   },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {

@@ -66,20 +66,23 @@ def free_memory(unload_models=True, empty_cuda=True, collect_python=True, trim_o
             notes.append(f"回收 Python 内存失败：{exc}")
     if empty_cuda:
         try:
+            cleared = False
             try:
                 import comfy.model_management as mm
 
                 mm.soft_empty_cache()
+                cleared = True
             except Exception:
                 pass
-            import torch
+            if not cleared:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                try:
-                    torch.cuda.ipc_collect()
-                except Exception:
-                    pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    try:
+                        torch.cuda.ipc_collect()
+                    except Exception:
+                        pass
             notes.append("已清空显存缓存")
         except Exception as exc:
             notes.append(f"清空显存缓存失败：{exc}")
@@ -116,11 +119,19 @@ class H3FreeMemory:
     RETURN_TYPES = (ANY,)
     RETURN_NAMES = ("输出",)
     FUNCTION = "run"
+    OUTPUT_NODE = True
     CATEGORY = "自定义/H3视频"
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        return __import__("time").time_ns()  # 每次运行都执行
+        if kwargs.get("输入") is None:
+            return float("nan")
+        return (
+            bool(kwargs.get("卸载所有模型", True)),
+            bool(kwargs.get("清空显存缓存", True)),
+            bool(kwargs.get("回收Python内存", True)),
+            bool(kwargs.get("还给操作系统", True)),
+        )
 
     def run(self, **kwargs):
         import os as _os, time as _tm

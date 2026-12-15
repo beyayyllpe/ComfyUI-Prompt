@@ -105,11 +105,16 @@ def _keys_template():
     }
     return tpl
 
+_KEYS_CACHE_SIG = None
+_KEYS_CACHE_DATA = {}
+
 def ensure_keys_file():
+    global _KEYS_CACHE_SIG, _KEYS_CACHE_DATA
     existing = {}
     if os.path.isfile(KEYS_FILE):
         try:
-            existing = json.load(open(KEYS_FILE, encoding="utf-8"))
+            with open(KEYS_FILE, "r", encoding="utf-8") as f:
+                existing = json.load(f)
         except Exception:
             pass
     tpl = _keys_template()
@@ -122,12 +127,24 @@ def ensure_keys_file():
         try:
             with open(KEYS_FILE, "w", encoding="utf-8") as f:
                 json.dump(existing, f, ensure_ascii=False, indent=2)
+            _KEYS_CACHE_SIG = None
         except Exception:
             pass
 
 def _read_keys():
+    global _KEYS_CACHE_SIG, _KEYS_CACHE_DATA
     try:
-        return json.load(open(KEYS_FILE, encoding="utf-8"))
+        st = os.stat(KEYS_FILE)
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig == _KEYS_CACHE_SIG:
+            return _KEYS_CACHE_DATA
+        with open(KEYS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+        _KEYS_CACHE_SIG = sig
+        _KEYS_CACHE_DATA = data
+        return data
     except Exception:
         return {}
 
@@ -262,6 +279,33 @@ def img_to_b64(tensor):
     img.save(buf, format="JPEG", quality=IMG_JPEG_Q, optimize=True)
     return base64.b64encode(buf.getvalue()).decode("utf-8"), orig, img.size
 
+def tensor_fingerprint(tensor):
+    """快速全画幅跨帧网格指纹（避免仅取角点像素导致纯色背景/黑边撞缓存）。"""
+    import hashlib
+    if not (hasattr(tensor, "shape") and hasattr(tensor, "dtype")):
+        return str(type(tensor).__name__)
+    try:
+        t = tensor.detach()
+        shape = tuple(int(x) for x in t.shape)
+        if t.numel() == 0:
+            return f"{shape}:{t.dtype}:empty"
+        if t.ndim == 4:
+            n, h, w, c = shape
+            f_idx = sorted({0, n // 4, n // 2, (3 * n) // 4, n - 1}) if n > 5 else list(range(n))
+            step_h = max(1, h // 16)
+            step_w = max(1, w // 16)
+            sub = t[f_idx, ::step_h, ::step_w, :min(c, 4)].float().cpu().numpy()
+        else:
+            flat = t.reshape(-1)
+            step = max(1, flat.numel() // 512)
+            sub = flat[::step].float().cpu().numpy()
+        q = (sub * 255.0).clip(-32768, 32767).astype("int16")
+        digest = hashlib.sha1(q.tobytes()).hexdigest()[:16]
+        return f"{shape}:{t.dtype}:{digest}"
+    except Exception:
+        return f"{tuple(tensor.shape)}:{getattr(tensor, 'dtype', '?')}"
+
+
 
 def _open_direct(req, timeout=30):
     """国内接口直连请求（腾讯/百度翻译用）"""
@@ -315,7 +359,7 @@ def call_ai(provider_name, model, key, system, user_text, temperature,
     if style == "anthropic":
         url     = base + "/messages"
         headers = {"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
-        minimal = {"model": model, "max_tokens": 6000 if thinking else 1500,
+        minimal = {"model": model, "max_tokens": 8192 if thinking else 4096,
                    "system": system, "messages": [{"role": "user", "content": user_content}]}
         payload = dict(minimal, temperature=temperature, **think_params)
         parse   = lambda d: "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")

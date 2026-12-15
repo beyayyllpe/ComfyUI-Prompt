@@ -101,8 +101,14 @@ def parse_timeline(text: str) -> dict:
     for i, sr in enumerate(segs_raw):
         if not isinstance(sr, dict):
             raise TimelineError(f"第 {i + 1} 段格式不对。")
+        raw_fr = sr.get("frames")
+        try:
+            fr_val = int(round(float(raw_fr))) if raw_fr is not None and str(raw_fr).strip() != "" else 124
+        except (TypeError, ValueError):
+            fr_val = 124
         seg = {
             "prompt": str(sr.get("prompt") or ""),
+            "frames": max(5, min(360, fr_val)),
             "first": _clean_one(sr.get("first")),
             "last": _clean_one(sr.get("last")),
             "guides": _clean_items(sr.get("guides"), f"第 {i + 1} 段的引导图片"),
@@ -133,6 +139,30 @@ def parse_timeline(text: str) -> dict:
             f = 0
         gps.append({"file": str(g.get("file") or "").replace("\\", "/").strip(), "f": f})
     out["gpoints"] = gps
+    out["tl_v2"] = bool(data.get("tl_v2"))
+    # 若前端时间轴已标记 tl_v2 且带有轨道数据，确保 segments 各段素材与轨道一致
+    if out["tl_v2"]:
+        n_segs = len(segments)
+        for tr_key, seg_key in (("vtracks", "images"), ("vidtracks", "videos"), ("audtracks", "audios")):
+            trs = data.get(tr_key)
+            if isinstance(trs, list):
+                common[seg_key] = []
+                for idx_s in range(n_segs):
+                    items_s = []
+                    for tr in trs:
+                        if not isinstance(tr, list):
+                            continue
+                        for clip in tr:
+                            if not isinstance(clip, dict):
+                                continue
+                            cf = str(clip.get("file") or "").replace("\\", "/").strip()
+                            try:
+                                ca, cb = int(clip.get("a", -1)), int(clip.get("b", -1))
+                            except (TypeError, ValueError):
+                                continue
+                            if cf and ca <= idx_s <= cb:
+                                items_s.append({"file": cf})
+                    segments[idx_s][seg_key] = items_s
     return out
 
 
@@ -146,6 +176,8 @@ def _resolve_prompt(text: str, common_counts: dict, seg_counts: dict, seg_no: in
         if n < 1:
             raise TimelineError(f"第 {seg_no} 段：引用编号必须从 1 开始：{m.group(0)}")
         if scope == "c":
+            if common_counts[kind] == 0 and n <= seg_counts[kind]:
+                return f"<{tag} {n}>"
             if n > common_counts[kind]:
                 raise TimelineError(
                     f"第 {seg_no} 段：提示词引用了公共区域第 {n} 个{cn}，但公共区域只有 {common_counts[kind]} 个。"
@@ -473,668 +505,97 @@ import urllib.request
 
 log = logging.getLogger("H3MultiSegment")
 
-# ==== H3 TASK COMMON BEGIN（由脚本嵌入，三个文件里这一段必须相同，不要手改） ====
-import hashlib as _hl
-import json as _js
-import logging as _lg
-import os as _os
-import re as _re
-import threading as _th
-import time as _tm
-
-# 任务登记表 + 日志。每个任务（一次「输出第几段=0」的运行）一个任务编号（时间戳），
-# 登记表只是「记忆」：记下每一段的潜空间文件、视频片段文件，读取/合并只按它来，查不到就报错，绝不去猜「最新的」。
-# 成功合并后自动删除；没跑完的超过 H3T_STALE_DAYS 天自动清理。日志单独保留最近 H3T_LOG_KEEP 个。
-_H3T_LOG = _lg.getLogger("h3_task")
-_H3T_LOCK = _th.RLock()
-H3T_LOG_KEEP = 20
-H3T_STALE_DAYS = 7
-H3T_MS_TYPE = "H3MultiSegmentInput"
-_H3T_ID = _re.compile(r"^[0-9A-Za-z_\-]{1,64}$")
-
-
-def h3t_root():
-    import folder_paths
-
-    return _os.path.realpath(folder_paths.get_output_directory())
-
-
-def h3t_dir(name):
-    d = _os.path.join(h3t_root(), name)
-    _os.makedirs(d, exist_ok=True)
-    return d
+try:
+    from _h3_task_common import (
+        _hl, _js, _lg, _os, _re, _th, _tm,
+        H3T_LOG_KEEP, H3T_STALE_DAYS, H3T_MS_TYPE,
+        H3T_VE_MODE, H3T_VE_FPS, H3T_VE_HEADS, H3T_VE_MIN, H3T_VE_MAX,
+        h3t_root, h3t_dir, h3t_clean_id, h3t_log_path, h3t_log,
+        h3t_anchors, h3t_shape, h3t_brief, h3t_logged, h3t_prune_logs,
+        h3t_rel, h3t_abs, h3t_rm, h3t_rmdir_if_empty,
+        h3t_reg_path, h3t_reg_load, h3t_reg_update, h3t_reg_delete,
+        h3t_latest_complete_task, h3t_seam_path, h3t_cleanup_task, h3t_purge_stale,
+        h3t_seg_fp, h3t_upstream, h3t_ms_pick, h3t_linked_fp, h3t_context,
+        h3t_prefix_nodes, h3t_prefix_join, h3t_overlap, h3t_next_number,
+        h3t_ve_settings, h3t_ve_apply, h3t_ve_joins, h3t_ve_plan,
+    )
+except ImportError:
+    from ._h3_task_common import (
+        _hl, _js, _lg, _os, _re, _th, _tm,
+        H3T_LOG_KEEP, H3T_STALE_DAYS, H3T_MS_TYPE,
+        H3T_VE_MODE, H3T_VE_FPS, H3T_VE_HEADS, H3T_VE_MIN, H3T_VE_MAX,
+        h3t_root, h3t_dir, h3t_clean_id, h3t_log_path, h3t_log,
+        h3t_anchors, h3t_shape, h3t_brief, h3t_logged, h3t_prune_logs,
+        h3t_rel, h3t_abs, h3t_rm, h3t_rmdir_if_empty,
+        h3t_reg_path, h3t_reg_load, h3t_reg_update, h3t_reg_delete,
+        h3t_latest_complete_task, h3t_seam_path, h3t_cleanup_task, h3t_purge_stale,
+        h3t_seg_fp, h3t_upstream, h3t_ms_pick, h3t_linked_fp, h3t_context,
+        h3t_prefix_nodes, h3t_prefix_join, h3t_overlap, h3t_next_number,
+        h3t_ve_settings, h3t_ve_apply, h3t_ve_joins, h3t_ve_plan,
+    )
 
 
-def h3t_clean_id(v):
-    v = v.strip() if isinstance(v, str) else ""
-    return v if _H3T_ID.match(v) else ""
+SYNTH_DEFAULT_FRAMES = 124  # 默认单段 124 帧（17*7+5，约 5.17 秒）
+SYNTH_MAX_SAMPLED = 345     # 360 帧上限内最大的 17k+5（17*20+5 = 345 帧，14.375 秒）
 
 
-# ------------------------------------------------------------------ 日志（终端 + 文件）
-def h3t_log_path(task):
-    return _os.path.join(h3t_dir("h3_logs"), task + ".log")
-
-
-def h3t_log(task, msg, level=_lg.INFO):
-    """终端 + 文件。有任务编号写进 h3_logs/<任务编号>.log；没有任务编号（手动单段运行）写进 h3_logs/手动运行_<日期>.log，同一天的手动运行都在这一个文件里。"""
-    text = f"[H3 任务 {task}] {msg}" if task else f"[H3] {msg}"
-    _H3T_LOG.log(level, text)
+def snap_sampled_frames(raw_frames, head_frames=0):
+    """吸附采样帧数到 H3 合法的 17k+5 网格：硬切段最小 5 帧，续接段最小 head+17 帧，最大 345 帧。"""
+    h = max(0, int(head_frames or 0))
+    lo = 5 if h <= 0 else (h + 17)
+    hi = SYNTH_MAX_SAMPLED
     try:
-        tag = {_lg.WARNING: "WARN ", _lg.ERROR: "ERROR "}.get(level, "")
-        path = h3t_log_path(task) if task else h3t_log_path("手动运行_" + _tm.strftime("%Y%m%d"))
-        with _H3T_LOCK, open(path, "a", encoding="utf-8") as f:
-            f.write(_tm.strftime("%m-%d %H:%M:%S ") + tag + str(msg) + "\n")
-    except Exception:
-        pass
-
-
-# ------------------------------------------------------------------ 详细日志的公共工具：输入输出摘要 + 给节点函数包一层（进入 / 退出 / 出错都记）
-def h3t_anchors(cond):
-    """条件里所有引导/参考/音频锚点的帧位置，例如「3(图) 22(音频)」；没有锚点返回「无」。"""
-    try:
-        out = []
-        for item in cond or []:
-            meta = item[1] if isinstance(item, (list, tuple)) and len(item) > 1 and isinstance(item[1], dict) else {}
-            for k in meta.get("minimax_keyframes") or []:
-                if not isinstance(k, dict):
-                    continue
-                kind = "音频" if "audio_latent" in k else "图" if "latent" in k else "?"
-                out.append(f"{k.get('resolved_frame_index', '?')}({kind})")
-        return " ".join(out) if out else "无"
-    except Exception:
-        return "（读取失败）"
-
-
-def h3t_shape(x):
-    try:
-        return tuple(x.shape)
-    except Exception:
-        return "?"
-
-
-def h3t_brief(v, _d=0):
-    """把一个输入/输出压成一小段文字：张量只写形状和类型，条件只写锚点位置，字符串截断。不写数据本身，所以日志再长也不会很大。"""
-    try:
-        if v is None:
-            return "无"
-        if isinstance(v, (bool, int, float)):
-            return str(v)
-        if isinstance(v, str):
-            t = v.replace("\n", "↵")
-            return repr(t if len(t) <= 80 else t[:80] + f"…(共{len(v)}字)")
-        if hasattr(v, "tensors") and not hasattr(v, "shape"):
-            return "嵌套张量[" + "; ".join(h3t_brief(t, _d + 1) for t in list(v.tensors)[:4]) + "]"
-        if hasattr(v, "shape") and hasattr(v, "dtype"):
-            dev = getattr(v, "device", None)
-            return f"张量{tuple(v.shape)} {v.dtype}" + (f" {dev}" if dev is not None else "")
-        if isinstance(v, dict):
-            if "samples" in v:
-                parts = ["samples=" + h3t_brief(v["samples"], _d + 1)]
-                if v.get("noise_mask") is not None:
-                    parts.append("noise_mask=" + h3t_brief(v["noise_mask"], _d + 1))
-                extra = [k for k in v if k not in ("samples", "noise_mask")]
-                if extra:
-                    parts.append("其他键=" + ",".join(map(str, extra[:6])))
-                return "潜空间{" + "，".join(parts) + "}"
-            if "waveform" in v:
-                return f"音频{{{h3t_brief(v['waveform'], _d + 1)}，采样率={v.get('sample_rate')}}}"
-            if isinstance(v.get("items"), list):
-                its = v["items"]
-                return f"引导{{{len(its)} 个：" + "，".join(f"第{i.get('frame')}帧 {h3t_brief(i.get('image'), _d + 1)}" for i in its[:8] if isinstance(i, dict)) + "}"
-            return "字典{" + ",".join(map(str, list(v)[:8])) + ("…" if len(v) > 8 else "") + "}"
-        if isinstance(v, (list, tuple)):
-            if v and isinstance(v[0], (list, tuple)) and len(v[0]) == 2 and isinstance(v[0][1], dict) and ("minimax_keyframes" in v[0][1] or "pooled_output" in v[0][1] or len(v[0][1]) >= 0 and hasattr(v[0][0], "shape")):
-                return f"条件×{len(v)}，锚点位置={h3t_anchors(v)}"
-            if _d >= 2:
-                return f"{type(v).__name__}×{len(v)}"
-            return "[" + "，".join(h3t_brief(x, _d + 1) for x in list(v)[:6]) + ("…" if len(v) > 6 else "") + "]"
-        return type(v).__name__
-    except Exception:
-        return "（摘要失败）"
-
-
-def _h3t_kw_brief(kw):
-    skip = {"prompt", "extra_pnginfo"}
-    return "，".join(f"{k}={h3t_brief(v)}" for k, v in kw.items() if k not in skip)
-
-
-def h3t_logged(label, task_of=None, log_error=True):
-    """给节点的运行函数包一层：进入时记「收到什么」，退出时记「输出什么、用了多久」，出错时记「收到的输入 + 完整报错 + 出错位置」再原样抛出。
-    记日志出任何问题都不影响节点本身。task_of(kw) 返回任务编号；不给就从提交内容里找。"""
-    import functools as _ft
-    import inspect as _ins
-    import traceback as _tb
-
-    def _task(kw):
-        try:
-            if task_of:
-                return task_of(kw) or ""
-            return (h3t_context(kw.get("prompt"), kw.get("unique_id")) or {}).get("task") or ""
-        except Exception:
-            return ""
-
-    def _begin(kw):
-        t = _task(kw)
-        try:
-            h3t_log(t, f"▶ 「{label}」开始｜收到：{_h3t_kw_brief(kw)}")
-        except Exception:
-            pass
-        return t, _tm.time()
-
-    def _end(t, t0, out):
-        try:
-            h3t_log(t, f"◀ 「{label}」完成｜输出：{h3t_brief(out)}｜用时 {_tm.time() - t0:.2f} 秒")
-        except Exception:
-            pass
-
-    def _fail(t, t0, kw, exc):
-        if not log_error:
-            return
-        try:
-            frames = _tb.extract_tb(exc.__traceback__)[-3:]
-            where = " ← ".join(f"{_os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(frames))
-            h3t_log(t, f"✖ 「{label}」出错（用时 {_tm.time() - t0:.2f} 秒）：{type(exc).__name__}: {exc}｜出错位置：{where}｜"
-                       f"出错时收到的输入：{_h3t_kw_brief(kw)}｜如果报错说尺寸、帧数、通道数对不上，对照上面「收到」里各个输入的形状，看是哪一个口接错了。", _lg.ERROR)
-        except Exception:
-            pass
-
-    def deco(fn):
-        if _ins.iscoroutinefunction(fn):
-            @_ft.wraps(fn)
-            async def aw(self, *a, **kw):
-                t, t0 = _begin(kw)
-                try:
-                    out = await fn(self, *a, **kw)
-                except Exception as exc:
-                    _fail(t, t0, kw, exc)
-                    raise
-                _end(t, t0, out)
-                return out
-            return aw
-
-        @_ft.wraps(fn)
-        def sw(self, *a, **kw):
-            t, t0 = _begin(kw)
-            try:
-                out = fn(self, *a, **kw)
-            except Exception as exc:
-                _fail(t, t0, kw, exc)
-                raise
-            _end(t, t0, out)
-            return out
-        return sw
-    return deco
-
-
-def h3t_prune_logs(keep=None, protect=""):
-    """只保留最近 keep 个日志；先删没出过错的旧日志，出过错的尽量留着。"""
-    keep = H3T_LOG_KEEP if keep is None else keep
-    try:
-        d = h3t_dir("h3_logs")
-        items = []
-        for n in _os.listdir(d):
-            if not n.endswith(".log") or n[:-4] == protect:
-                continue
-            p = _os.path.join(d, n)
-            try:
-                with open(p, encoding="utf-8", errors="ignore") as f:
-                    bad = "ERROR " in f.read()
-                items.append((bad, _os.path.getmtime(p), p))
-            except OSError:
-                continue
-        extra = len(items) + (1 if protect else 0) - keep
-        for _bad, _m, p in sorted(items)[: max(0, extra)]:
-            try:
-                _os.remove(p)
-            except OSError:
-                pass
-    except Exception:
-        pass
-
-
-# ------------------------------------------------------------------ 路径（一律限制在 output 目录内）
-def h3t_rel(path):
-    return _os.path.relpath(_os.path.realpath(path), h3t_root()).replace(_os.sep, "/")
-
-
-def h3t_abs(rel):
-    if not rel or not isinstance(rel, str):
-        return None
-    root = h3t_root()
-    full = _os.path.realpath(_os.path.join(root, rel))
-    return full if full != root and full.startswith(root + _os.sep) else None
-
-
-def h3t_rm(rel):
-    p = h3t_abs(rel)
-    if p and _os.path.isfile(p):
-        try:
-            _os.remove(p)
-            return True
-        except OSError:
-            return False
-    return False
-
-
-def h3t_rmdir_if_empty(rel):
-    p = h3t_abs(rel)
-    if p and _os.path.isdir(p):
-        try:
-            _os.rmdir(p)
-        except OSError:
-            pass
-
-
-# ------------------------------------------------------------------ 登记表
-def h3t_reg_path(task):
-    return _os.path.join(h3t_dir("h3_tasks"), task + ".json")
-
-
-def h3t_reg_load(task):
-    try:
-        with open(h3t_reg_path(task), encoding="utf-8") as f:
-            data = _js.load(f)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def h3t_reg_update(task, fn):
-    with _H3T_LOCK:
-        data = h3t_reg_load(task) or {"task": task, "created": _tm.time(), "segments": {}}
-        if not isinstance(data.get("segments"), dict):
-            data["segments"] = {}
-        fn(data)
-        data["updated"] = _tm.time()
-        path = h3t_reg_path(task)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            _js.dump(data, f, ensure_ascii=False)
-        _os.replace(tmp, path)
-        return data
-
-
-def h3t_reg_delete(task):
-    try:
-        _os.remove(h3t_reg_path(task))
-    except OSError:
-        pass
-
-
-def h3t_latest_complete_task():
-    """没有任务编号时用：登记表里最近更新的、总段数已知且每一段的视频片段文件都在的任务；没有就返回 ""。"""
-    try:
-        d = h3t_dir("h3_tasks")
-        names = [n[:-5] for n in _os.listdir(d) if n.endswith(".json")]
-    except OSError:
-        return ""
-    best, best_t = "", -1.0
-    for t in names:
-        reg = h3t_reg_load(t) or {}
-        total = int(reg.get("total") or 0)
-        segs = reg.get("segments") or {}
-        if total < 1:
-            continue
-        ok = True
-        for i in range(1, total + 1):
-            p = h3t_abs((segs.get(str(i)) or {}).get("video"))
-            if not p or not _os.path.isfile(p):
-                ok = False
-                break
-        if ok and float(reg.get("updated") or 0) > best_t:
-            best, best_t = t, float(reg.get("updated") or 0)
-    return best
-
-
-def h3t_seam_path(task):
-    """接缝检查用的临时记录（上一段结尾的缩小画面）：放在登记表旁边，任务清理时一起删。"""
-    return h3t_reg_path(task)[:-5] + ".seam.npz"
-
-
-def h3t_cleanup_task(task, latents=True, videos=False):
-    """成功合并后：删登记表；按开关删这个任务登记过的潜空间/片段文件（只删登记表里列出的，且必须在 output 内）。"""
-    data = h3t_reg_load(task) or {}
-    n = 0
-    if h3t_rm(h3t_seam_path(task)):
-        n += 1
-    for seg in (data.get("segments") or {}).values():
-        if latents and h3t_rm(seg.get("latent")):
-            n += 1
-        if videos and h3t_rm(seg.get("video")):
-            n += 1
-    if videos and data.get("seg_dir"):
-        h3t_rmdir_if_empty(data["seg_dir"])
-    h3t_reg_delete(task)
-    return n
-
-
-def h3t_purge_stale(keep_task=""):
-    """没跑完的旧任务（超过 H3T_STALE_DAYS 天没动过）：删登记表和它登记过的潜空间文件。片段视频不动，免得误删你想留的东西。"""
-    try:
-        d = h3t_dir("h3_tasks")
-        now = _tm.time()
-        for n in _os.listdir(d):
-            if not n.endswith(".json") or n[:-5] == keep_task:
-                continue
-            p = _os.path.join(d, n)
-            if now - _os.path.getmtime(p) < H3T_STALE_DAYS * 86400:
-                continue
-            task = n[:-5]
-            k = h3t_cleanup_task(task, latents=True, videos=False)
-            h3t_log("", f"已清理过期任务 {task}（{H3T_STALE_DAYS} 天没动过），删除 {k} 个潜空间文件。")
-    except Exception:
-        pass
-
-
-# ------------------------------------------------------------------ 从提交的 PROMPT 里读出「现在是哪个任务的第几段」
-def h3t_seg_fp(seg):
-    clean = {k: v for k, v in seg.items() if isinstance(k, str) and not k.startswith(("_", "ui"))} if isinstance(seg, dict) else seg
-    return _hl.sha1(_js.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-
-
-def _h3t_inputs_from(v):
-    """API 提示词里一个节点直接连着的上游节点编号（连线写成 [编号, 输出口]）。"""
-    out = []
-    for x in ((v or {}).get("inputs") or {}).values() if isinstance(v, dict) else []:
-        if isinstance(x, list) and len(x) == 2 and isinstance(x[0], (str, int)) and isinstance(x[1], int) and not isinstance(x[1], bool):
-            out.append(str(x[0]))
-    return out
-
-
-def h3t_upstream(prompt, uid):
-    """uid 这个节点的全部上游节点编号（顺着连线一直往上找）。"""
-    seen, stack = set(), [str(uid)]
-    while stack:
-        k = stack.pop()
-        for u in _h3t_inputs_from(prompt.get(k)):
-            if u not in seen:
-                seen.add(u)
-                stack.append(u)
-    return seen
-
-
-def h3t_ms_pick(prompt, uid=None):
-    """找出 uid 这个节点属于哪一个「H3 多段输入」。一个工作流里可以有好几个多段输入（各个模式各一个）：
-    只有一个就用它；有多个时用 uid 上游连着的那个；还分不出来，就用填了任务编号的那个。返回 (编号, 节点)，找不到返回 (None, None)。"""
-    if not isinstance(prompt, dict):
-        return None, None
-    ms = {str(k): v for k, v in prompt.items() if isinstance(v, dict) and v.get("class_type") == H3T_MS_TYPE}
-    if len(ms) <= 1:
-        return next(iter(ms.items()), (None, None))
-    pool = ms
-    if uid is not None and str(uid) != "":
-        u = str(uid)
-        if u in ms:
-            return u, ms[u]
-        up = h3t_upstream(prompt, u)
-        hit = {k: v for k, v in ms.items() if k in up}
-        if len(hit) == 1:
-            return next(iter(hit.items()))
-        if hit:
-            pool = hit
-    tasked = {k: v for k, v in pool.items() if h3t_clean_id((v.get("inputs") or {}).get("任务编号"))}
-    if len(tasked) == 1:
-        return next(iter(tasked.items()))
-    return None, None
-
-
-def h3t_linked_fp(prompt, ms_id):
-    """「第 N 段提示词」「全局提示词」连了线的：把连线上游节点的输入算成指纹，改了文字就不会误用旧潜空间。返回 {段索引(0起): 指纹, "g": 全局指纹}。"""
-    out = {}
-    try:
-        node = prompt.get(str(ms_id)) if ms_id is not None else None
-        if not isinstance(node, dict):
-            return out
-
-        def fp_of(v):
-            ids = {str(v[0])} | h3t_upstream(prompt, str(v[0]))
-            items = {k: (prompt.get(k) or {}).get("inputs") for k in sorted(ids) if isinstance(prompt.get(k), dict)}
-            return _hl.sha1(_js.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
-
-        for name, v in (node.get("inputs") or {}).items():
-            if not (isinstance(v, list) and len(v) == 2):
-                continue
-            m = _re.match(r"^第(\d+)段提示词$", str(name))
-            if m:
-                out[int(m.group(1)) - 1] = fp_of(v)
-            elif name == "全局提示词":
-                out["g"] = fp_of(v)
-    except Exception:
-        pass
-    return out
-
-
-def h3t_context(prompt, uid=None):
-    """没有任务编号（手动单段运行）或找不到「H3 多段输入」节点时返回 None，各节点就按自己的控件手动工作。
-    uid：调用这个函数的节点编号。工作流里有多个多段输入时，靠它找到连在自己上游的那一个。"""
-    try:
-        if not isinstance(prompt, dict):
-            return None
-        ms_id, ms_node = h3t_ms_pick(prompt, uid)
-        if ms_node is None:
-            return None
-        is_ve = (ms_node.get("inputs") or {}).get("生成模式") == H3T_VE_MODE
-        inp = ms_node.get("inputs") or {}
-        task = h3t_clean_id(inp.get("任务编号"))
-        seg = int(inp.get("输出第几段"))
-        tl = _js.loads(inp.get("时间线数据"))
-        segs = tl.get("segments")
-        if not task or not isinstance(segs, list) or not (1 <= seg <= len(segs)):
-            return None
-        dj = "硬切" if inp.get("生成模式") == "首尾帧视频" else "复制"
-        pj = h3t_prefix_join(prompt, ms_id)  # 前缀复制节点上选的衔接方式；没有这个节点就用模式默认（参考生视频 复制，首尾帧 硬切）
-        if pj and not is_ve:
-            dj = "硬切" if pj == "图片引导" else pj  # 图片引导只有视频编辑模式有；其他模式当作不衔接
-        if is_ve:
-            joins = h3t_ve_joins(tl)
-        else:
-            joins = ["硬切"] + [dj] * (len(segs) - 1)  # 全局一个衔接方式（前缀复制节点上选的），第 1 段永远不衔接
-        if is_ve:
-            h3t_ve_apply(tl, inp, prompt, ms_id)
-            joins = h3t_ve_joins(tl)
-        fps = [h3t_seg_fp(s) for s in segs]
-        if is_ve:  # 视频/分割点/尺寸变了，之前保存的潜空间都作废
-            ve = h3t_ve_settings(tl)
-            try:
-                ve["mp"] = int(inp.get("参考视频最大边长") or 0)  # 最大边长是节点上的控件
-            except (TypeError, ValueError):
-                ve["mp"] = 0
-            v = tl.get("video") if isinstance(tl.get("video"), dict) else {}
-            salt = {"video": [v.get("file"), v.get("start"), v.get("end")], "cuts": tl.get("cuts"),
-                    "ve": [ve["mp"], ve["join"], ve["head"]]}
-            fps = [h3t_seg_fp({**s, "ve_salt": salt}) if isinstance(s, dict) else h3t_seg_fp(s) for s in segs]
-        lk = h3t_linked_fp(prompt, ms_id)
-        if lk:  # 分段提示词连了线：把上游文字算进指纹
-            fps = [_hl.sha1((str(f) + repr(lk.get(i)) + repr(lk.get("g"))).encode("utf-8")).hexdigest()[:16] for i, f in enumerate(fps)]
-        return {
-            "task": task,
-            "ms_id": ms_id,
-            "audio_mode": h3t_ve_settings(tl)["audio"] if is_ve else "",
-            "is_ve": bool(is_ve),
-            "seg": seg,
-            "total": len(segs),
-            "join": joins[seg - 1],
-            "joins": joins,
-            "fps": fps,
-            "hard_start": seg == 1 or joins[seg - 1] == "硬切",
-        }
-    except Exception:
-        return None
-
-
-def h3t_prefix_nodes(prompt, ms_id=None):
-    """工作流里的「前缀复制」节点。给了 ms_id（多段输入的编号）时，只要接在这个多段输入下游的那些；
-    一个都没有就退回全部（兼容只有一套流程的旧工作流）。"""
-    try:
-        pcs = [(str(k), v) for k, v in prompt.items() if isinstance(v, dict) and v.get("class_type") == "MiniMaxH3LatentPrefixCopy"]
-    except Exception:
-        return []
-    if ms_id is not None and len(pcs) > 1:
-        mine = [(k, v) for k, v in pcs if str(ms_id) in h3t_upstream(prompt, k)]
-        if mine:
-            return mine
-    return pcs
-
-
-def h3t_prefix_join(prompt, ms_id=None):
-    """从「前缀复制」节点的「衔接方式」下拉框读用户选的方式（复制 / 引导 / 图片引导 / 硬切）；没有这个节点就返回 None。"""
-    try:
-        for _k, v in h3t_prefix_nodes(prompt, ms_id):
-            j = (v.get("inputs") or {}).get("衔接方式")
-            if j in ("复制", "引导", "图片引导", "硬切"):
-                return j
-    except Exception:
-        pass
-    return None
-
-
-def h3t_overlap(prompt, default=22, ms_id=None):
-    """从「前缀复制」节点读重叠帧数（找不到就用 default）。ms_id：只看接在这个多段输入下游的前缀复制。"""
-    try:
-        for _k, v in h3t_prefix_nodes(prompt, ms_id):
-            n = (v.get("inputs") or {}).get("重叠帧数")
-            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-                return n
-        for k, v in prompt.items():  # 没有前缀复制节点：视频编辑用时间线数据里的值（默认 22）
-            if ms_id is not None and str(k) != str(ms_id):
-                continue
-            if isinstance(v, dict) and v.get("class_type") == H3T_MS_TYPE and (v.get("inputs") or {}).get("生成模式") == H3T_VE_MODE:
-                return h3t_ve_settings(_js.loads(v["inputs"]["时间线数据"]))["head"]
-    except Exception:
-        pass
-    return default
-
-
-def h3t_next_number(folder, stem, ext):
-    """像 ComfyUI 保存图片那样：扫描文件夹里 stem_NNNNN.ext 的最大编号 + 1。"""
-    pat = _re.compile("^" + _re.escape(stem) + r"_(\d{5,})\." + _re.escape(ext) + "$")
-    top = 0
-    try:
-        for n in _os.listdir(folder):
-            m = pat.match(n)
-            if m:
-                top = max(top, int(m.group(1)))
-    except OSError:
-        pass
-    return top + 1
-
-
-# ------------------------------------------------------------------ 视频编辑：分段规划（纯算术）
-H3T_VE_MODE = "视频编辑"
-H3T_VE_FPS = 24
-H3T_VE_HEADS = (5, 22, 39, 56)  # 衔接头：整数个视频潜空间步
-H3T_VE_MIN, H3T_VE_MAX = 96, 360  # 模型训练范围（采样帧数）
-
-
-def h3t_ve_settings(tl):
-    ve = tl.get("ve") if isinstance(tl, dict) and isinstance(tl.get("ve"), dict) else {}
-    try:
-        head = int(ve.get("head", 22))
+        val = int(round(float(raw_frames)))
     except (TypeError, ValueError):
-        head = 22
-    head = min(H3T_VE_HEADS, key=lambda h: (abs(h - head), -h))  # 不合法就吸附到最近的合法重叠帧数（5/22/39/56）
-    return {
-        "head": head,
-        "join": ve.get("join") if ve.get("join") in ("引导", "复制", "图片引导") else "硬切",
-        "long_edge": int(ve.get("long_edge") or 1344),
-        "width": int(ve.get("width") or 0),
-        "height": int(ve.get("height") or 0),
-        "audio": ve.get("audio") if ve.get("audio") in ("静音", "保留原音频", "模型生成") else "静音",
-    }
+        val = SYNTH_DEFAULT_FRAMES
+    val = max(lo, min(hi, val))
+    k = max(0, int((val - 5) / 17.0 + 0.5))
+    snapped = 17 * k + 5
+    return max(lo, min(hi, snapped))
 
 
-def _h3t_files(items):
-    out = []
-    for it in items or []:
-        f = it.get("file") if isinstance(it, dict) else it
-        f = str(f or "").replace("\\", "/").strip()
-        if f:
-            out.append(f)
-    return out
+def synth_effective_join_head(tl, prompt=None, ms_id=None):
+    """参考生视频 / 首尾帧视频的有效衔接方式与重叠帧数：读取下游「H3 潜空间前缀复制」，无该节点或选了图片引导时按硬切处理。"""
+    ve = tl.get("ve") if isinstance(tl, dict) and isinstance(tl.get("ve"), dict) else {}
+    pj = h3t_prefix_join(prompt, ms_id) if isinstance(prompt, dict) else ve.get("join")
+    join = pj if pj in ("复制", "引导") else "硬切"
+    raw_head = h3t_overlap(prompt, ve.get("head", 22), ms_id) if isinstance(prompt, dict) else ve.get("head", 22)
+    try:
+        h_val = int(raw_head)
+    except (TypeError, ValueError):
+        h_val = 22
+    head = min(H3T_VE_HEADS, key=lambda x: (abs(x - h_val), -x))
+    return join, head
 
 
-def h3t_ve_refs(tl, i):
-    """第 i 段（0 起）实际用到的参考图文件列表：公共 + 本段。"""
-    common = (tl.get("common") or {}).get("images") if isinstance(tl.get("common"), dict) else []
-    seg = tl["segments"][i]
-    return _h3t_files(common) + _h3t_files(seg.get("images") if isinstance(seg, dict) else [])
-
-
-def h3t_ve_apply(tl, inp, prompt=None, ms_id=None):
-    """衔接方式、重叠帧数都读工作流里「H3 潜空间前缀复制」节点上的设置（没有该节点：硬切、22）。
-    ms_id：这个多段输入的编号——工作流里有好几套流程时，只读接在它下游的前缀复制。
-    结果写进 tl["ve"]（界面也会同步写进时间线数据，这里再覆盖一次，没有界面脚本也一致）。"""
-    if isinstance(tl, dict) and isinstance(inp, dict):
-        ve = dict(tl.get("ve")) if isinstance(tl.get("ve"), dict) else {}
-        pj = h3t_prefix_join(prompt, ms_id) if isinstance(prompt, dict) else None
-        if pj:
-            ve["join"] = pj  # 衔接方式以「前缀复制」节点上的下拉框为准
-        else:
-            ve["join"] = "硬切"  # 没有前缀复制节点就没有衔接方式可选：每段独立
-        ve["head"] = h3t_overlap(prompt, 22, ms_id) if isinstance(prompt, dict) else ve.get("head", 22)
-        tl["ve"] = ve
-    return tl
-
-
-def h3t_ve_joins(tl):
-    """视频编辑的每段衔接方式：由前缀复制节点上选的衔接方式决定；第 1 段永远是硬切。"""
-    segs = tl["segments"]
-    j = h3t_ve_settings(tl)["join"]
-    return ["硬切"] + [j] * (len(segs) - 1)
-
-
-def _round_to(value, lo, step, offset):
-    """离 value 最近的 step*k+offset（不小于 lo，平局取较大者）。"""
-    k = max(0, int((max(value, lo) - offset) / step + 0.5))
-    cand = offset + step * k
-    return max(cand, lo)
-
-
-def h3t_ve_plan(tl, total_frames):
-    """按分割点算出每段的帧数。返回 (plan 列表, 警告列表)。
-
-    第一段（以及硬切的段）没有衔接头，采样 = 交付 = 17k+5；其余段交付 17m 帧，采样 = 头 + 交付。
-    分割点会吸附到最近的合法帧；最后一段补齐到合法长度，多出来的帧在最后裁掉。"""
-    segs = tl["segments"]
-    n = len(segs)
-    cuts = [float(c) for c in (tl.get("cuts") or [])]
-    if len(cuts) != n - 1:
-        raise ValueError(f"分割点有 {len(cuts)} 个，应该比分段数少 1（现在 {n} 段）。")
-    if any(b <= a for a, b in zip(cuts, cuts[1:])) or (cuts and cuts[0] <= 0):
-        raise ValueError("分割点必须按时间从小到大，而且都在视频开头之后。")
-    head = h3t_ve_settings(tl)["head"]
-    joins = h3t_ve_joins(tl)
-    total = int(total_frames)
+def synth_plan(tl, prompt=None, ms_id=None):
+    """无源视频模式（参考生视频 / 首尾帧视频）的时间轴分段规划。返回 (plan, warns, total_story_frames)。"""
+    segs = (tl.get("segments") or []) if isinstance(tl, dict) else []
+    join, head = synth_effective_join_head(tl, prompt, ms_id)
     plan, warns, pos = [], [], 0
-    for i in range(n):
-        hard = joins[i] == "硬切"
+    for i, seg in enumerate(segs):
+        hard = (i == 0) or (join == "硬切")
+        j_cur = "硬切" if hard else join
         h = 0 if hard else head
-        lo, step, off = (5, 17, 5) if hard else (17, 17, 0)
-        if not hard and pos < h:
-            raise ValueError(f"第 {i + 1} 段需要 {h} 帧衔接头，但前面只有 {pos} 帧：请把前面的分割点往后移。")
-        if i < n - 1:
-            want = int(cuts[i] * H3T_VE_FPS + 0.5) - pos
-            delivered = _round_to(want, lo, step, off)
-            if pos + delivered >= total:
-                raise ValueError(f"第 {i + 1} 段的分割点吸附后已到视频结尾，请把分割点往前移或减少分段。")
-        else:
-            remain = total - pos
-            if remain <= 0:
-                raise ValueError("最后一段没有画面：分割点太靠近视频结尾。")
-            delivered = _round_to(remain, lo, step, off)
-            if delivered < remain:
-                delivered += step
-        sampled = h + delivered
-        if sampled > H3T_VE_MAX:
-            raise ValueError(f"第 {i + 1} 段采样 {sampled} 帧，超过模型范围 {H3T_VE_MAX} 帧（约 15 秒）：请再加分割点。")
+        raw_f = seg.get("frames") if isinstance(seg, dict) else SYNTH_DEFAULT_FRAMES
+        sampled = snap_sampled_frames(raw_f if raw_f else SYNTH_DEFAULT_FRAMES, h)
+        delivered = sampled - h
         if sampled < H3T_VE_MIN:
-            warns.append(f"第 {i + 1} 段只有 {sampled} 帧（约 {sampled / H3T_VE_FPS:.1f} 秒），低于模型训练范围 {H3T_VE_MIN} 帧，效果可能变差。")
-        plan.append({"index": i, "head": h, "delivered": delivered, "sampled": sampled, "story_start": pos,
-                     "story_end": pos + delivered, "join": joins[i], "tail_cut": 0})
+            warns.append(
+                f"第 {i + 1} 段采样 {sampled} 帧（约 {sampled / H3T_VE_FPS:.1f} 秒），低于模型训练范围 {H3T_VE_MIN} 帧（4 秒），效果可能变差。"
+            )
+        plan.append({
+            "index": i,
+            "head": h,
+            "delivered": delivered,
+            "sampled": sampled,
+            "story_start": pos,
+            "story_end": pos + delivered,
+            "join": j_cur,
+            "tail_cut": 0,
+        })
         pos += delivered
-    plan[-1]["tail_cut"] = pos - total
-    return plan, warns
-# ==== H3 TASK COMMON END ====
+    return plan, warns, pos
 
 
 def apply_linked_prompts(tl, kw):
@@ -1191,10 +652,47 @@ for _r in (7, 8, 9):
 # 其它模式下前端会把它们改名，连线时 ComfyUI 不再按类型拦截，接错口请自己留意名字。
 OUTPUT_LAYOUT = [(o[0], "*", o[2], o[3]) for o in OUTPUT_LAYOUT]
 
-# 每个模式的输出口排布：(名字, 种类, 序号)。位置一旦定下就不随素材数量变化——素材变多只在末尾追加，已接的线不会错位。
-LAYOUT_REF = [(n, k, i) for n, _t, k, i in OUTPUT_LAYOUT]
-LAYOUT_FL = [("首帧", "first", 0), ("尾帧", "last", 0), ("提示词", "prompt", 0)] + \
-            [(f"引导图片{r}", "guide", r) for r in range(1, 7)]
+# 清爽动态版输出口排布：(名字, 种类, 序号)，前后端严格同名同序，「引导」永远在最后一个口。
+def ref_max_counts(tl):
+    common = (tl.get("common") or {}) if isinstance(tl, dict) else {}
+    segs = (tl.get("segments") or []) if isinstance(tl, dict) else []
+    c_img = len(common.get("images") or [])
+    c_vid = len(common.get("videos") or [])
+    c_aud = len(common.get("audios") or [])
+    n_img = min(9, max([c_img + len(s.get("images") or []) for s in segs] or [0]))
+    n_vid = min(3, max([c_vid + len(s.get("videos") or []) for s in segs] or [0]))
+    n_aud = min(3, max([c_aud + len(s.get("audios") or []) for s in segs] or [0]))
+    return n_img, n_vid, n_aud
+
+
+def ref_layout(n_img=0, n_vid=0, n_aud=0):
+    """参考生视频输出口：提示词 / 长度 / 参考图1…N / (参考视频r + 参考视频音轨r)… / 参考音频1…K / 引导。"""
+    out = [("提示词", "prompt", 0), ("长度", "len", 0)]
+    for r in range(1, min(9, int(n_img)) + 1):
+        out.append((f"参考图{r}", "img", r))
+    for r in range(1, min(3, int(n_vid)) + 1):
+        out.append((f"参考视频{r}", "vid", r))
+        out.append((f"参考视频音轨{r}", "vaud", r))
+    for r in range(1, min(3, int(n_aud)) + 1):
+        out.append((f"参考音频{r}", "aud", r))
+    return out + [("引导", "guide", 0)]
+
+
+def fl_layout():
+    """首尾帧视频输出口：首帧 / 尾帧 / 提示词 / 长度 / 引导。"""
+    return [
+        ("首帧", "first", 0),
+        ("尾帧", "last", 0),
+        ("提示词", "prompt", 0),
+        ("长度", "len", 0),
+        ("引导", "guide", 0),
+    ]
+
+
+LAYOUT_REF = ref_layout(0, 0, 0)
+LAYOUT_FL = fl_layout()
+
+
 def ve_layout(n_ref):
     """视频编辑的输出口：缩放视频 / 原视频 / 音频 / 提示词 / 长度 / 参考图1…N / 引导。
     参考图只显示用到的张数（N = 各段里最多的张数），「引导」永远是最后一个口；N 变化时界面会把「引导」口上的线一起搬过去。"""
@@ -1218,15 +716,33 @@ def _pack(layout, singles, pools):
 
 
 # --------------------------------------------------------------------------- 文件读取
+_MEDIA_ANNO_RE = re.compile(r"^(.*?)\s+\[(input|output)\]$", re.IGNORECASE)
+
+
+def _split_media_ref(rel: str) -> tuple[str, str]:
+    """拆分素材引用后缀（如 'foo.png [output]' -> ('foo.png', 'output')；无后缀默认 'input'）。"""
+    s = str(rel or "").replace("\\", "/").strip()
+    src_type = "input"
+    m = _MEDIA_ANNO_RE.match(s)
+    if m:
+        s = m.group(1).strip()
+        src_type = m.group(2).lower()
+    return s.lstrip("/"), src_type
+
+
 def _input_path(rel: str) -> str:
     import folder_paths
 
-    base = os.path.abspath(folder_paths.get_input_directory())
-    full = os.path.abspath(os.path.join(base, rel.replace("/", os.sep)))
+    clean_rel, src_type = _split_media_ref(rel)
+    if not clean_rel:
+        raise TimelineError(f"素材路径无效：{rel}")
+    base_dir = folder_paths.get_output_directory() if src_type == "output" else folder_paths.get_input_directory()
+    base = os.path.realpath(base_dir)
+    full = os.path.realpath(os.path.join(base, clean_rel.replace("/", os.sep)))
     if full != base and not full.startswith(base + os.sep):
-        raise TimelineError(f"素材路径不在 input 目录内，已拒绝：{rel}")
+        raise TimelineError(f"素材路径不在 {src_type} 目录内，已拒绝：{rel}")
     if not os.path.isfile(full):
-        raise TimelineError(f"找不到素材文件：{rel}（应在 ComfyUI 的 input 目录里）")
+        raise TimelineError(f"找不到素材文件：{rel}（应在 ComfyUI 的 {src_type} 目录里）")
     return full
 
 
@@ -1322,14 +838,25 @@ def _load_video(path: str, long_edge: int, fps: float = 0.0):
     return torch.from_numpy(arr)
 
 
-def pack_outputs(prompt, images, videos, video_audios, audios, guides=(), first=None, last=None, frame_mode=False):
-    """按模式的固定顺序摆放；没用到的口放 None。"""
-    pools = {"img": list(images), "vid": list(videos), "vaud": list(video_audios), "aud": list(audios), "guide": list(guides)}
-    singles = {"prompt": prompt}
+def pack_ref(prompt, length, images, videos, video_audios, audios, guide, n_img, n_vid, n_aud):
+    """按参考生视频动态布局打包输出。"""
+    singles = {"prompt": prompt, "len": int(length), "guide": guide}
+    pools = {"img": list(images), "vid": list(videos), "vaud": list(video_audios), "aud": list(audios)}
+    return _pack(ref_layout(n_img, n_vid, n_aud), singles, pools)
+
+
+def pack_fl(prompt, length, first, last, guide):
+    """按首尾帧视频清爽布局打包输出。"""
+    singles = {"first": first, "last": last, "prompt": prompt, "len": int(length), "guide": guide}
+    return _pack(fl_layout(), singles, {})
+
+
+def pack_outputs(prompt, images, videos, video_audios, audios, guides=(), first=None, last=None, frame_mode=False, length=124):
+    """兼容旧调用签名。"""
+    g_dict = guides if isinstance(guides, dict) and "items" in guides else {"items": list(guides or [])}
     if frame_mode:
-        singles.update(first=first, last=last)
-        return _pack(LAYOUT_FL, singles, pools)
-    return _pack(LAYOUT_REF, singles, pools)
+        return pack_fl(prompt, length, first, last, g_dict)
+    return pack_ref(prompt, length, images, videos, video_audios, audios, g_dict, len(images), len(videos), len(audios))
 
 
 VE_NAMES = [n for n, _k, _i in ve_layout(0)]
@@ -1408,11 +935,10 @@ class H3MultiSegmentInput:
     FUNCTION = "run"
     CATEGORY = CATEGORY
     DESCRIPTION = (
-        "多段提示词 + 公共/本段素材。参考生视频模式：输出带官方标签（<Picture N> / <Video N> / <Audio N>）的提示词，"
-        "以及对应编号的参考图、参考视频、参考视频音轨、参考音频，接官方 MiniMaxH3ReferenceToVideo 同编号的输入；"
-        "首尾帧视频模式：输出首帧、尾帧，接 MiniMaxH3ImageToVideo。"
-        "「衔接方式」（复制/引导/硬切）接「H3 潜空间前缀复制」的「衔接方式(来自多段输入)」。"
-        "「引导图片N」接官方「添加引导」的图输入。没用到的口输出 None。"
+        "全模式时间轴多段输入：参考生视频、首尾帧视频、视频编辑均支持时间轴分段与帧级引导点。\n"
+        "· 参考生视频：输出「提示词」「长度」及按需显示的参考图/参考视频/视频音轨/参考音频，末尾「引导」口接「H3 批量添加引导」；\n"
+        "· 首尾帧视频：输出「首帧」「尾帧」「提示词」「长度」「引导」；\n"
+        "· 视频编辑：输出「缩放视频」「原视频」「音频」「提示词」「长度」、参考图1..N 及末尾「引导」。"
     )
 
     @classmethod
@@ -1434,8 +960,10 @@ class H3MultiSegmentInput:
                         except Exception:
                             h.update(f"|{rel}:missing".encode())
                 return h.hexdigest()
-            res = resolve_segment(apply_linked_prompts(parse_timeline(data), kw), int(seg) - 1, mode, kw.get(W_GIN))
+            tl0 = apply_linked_prompts(parse_timeline(data), kw)
+            res = resolve_segment(tl0, int(seg) - 1, mode, kw.get(W_GIN))
             names = [f for fl in res["files"].values() for f in fl] + list(res["guides"])
+            names += [g["file"] for g in tl0.get("gpoints", []) if g.get("file")]
             names += [f for f in (res["first"], res["last"]) if f]
             for rel in names:
                 try:
@@ -1481,8 +1009,9 @@ class H3MultiSegmentInput:
         from server import PromptServer
         inst = PromptServer.instance
         bases = [f"http://127.0.0.1:{getattr(inst, 'port', 8188)}"]
+        wf_obj = (kw.get("extra_pnginfo") or {}).get("workflow")
         data = {"output": prompt, "nodes": nodes, "task": task, "start": start, "total": total, "client_id": getattr(inst, "client_id", None),
-                "workflow": (kw.get("extra_pnginfo") or {}).get("workflow")}
+                "workflow": wf_obj, "workflow_id": wf_obj.get("id") if isinstance(wf_obj, dict) else None}
         res = _submit_all(bases, data)
         if not res.get("ok"):
             raise ValueError("后端自动提交各段失败：" + str(res.get("error")))
@@ -1541,6 +1070,9 @@ class H3MultiSegmentInput:
             )
         try:
             tl = apply_linked_prompts(parse_timeline(data), kw)
+            n_seg_tot = len(tl["segments"])
+            if seg > n_seg_tot:
+                raise TimelineError(f"「输出第几段」是 {seg}，但时间轴只有 {n_seg_tot} 段。")
             res = resolve_segment(tl, seg - 1, mode, common)
         except TimelineError as exc:
             raise ValueError(f"[H3 多段输入] {exc}") from None
@@ -1552,14 +1084,39 @@ class H3MultiSegmentInput:
                 h3t_purge_stale(keep_task=task)
             h3t_log(task, f"第 {seg}/{n_seg} 段开始（衔接：{(h3t_context(kw.get('prompt'), kw.get('unique_id')) or {}).get('join') or res['join']}）")
 
+        plan, plan_warns, total_frames = synth_plan(tl, kw.get("prompt"), kw.get("unique_id"))
+        entry = plan[seg - 1]
+        seg_len = int(entry["sampled"])
+        if seg == 1:
+            for msg in plan_warns:
+                log.warning("[H3 多段输入] %s", msg)
+                if task:
+                    h3t_log(task, msg, logging.WARNING)
+
         files = res["files"]
         try:
-            guides = [_load_image(_input_path(f)) for f in res["guides"]]
+            if tl.get("gpoints"):
+                guide_out = self._ve_guides(task, tl, plan, seg, total_frames, tag="[H3 多段输入]")
+            elif res["guides"]:
+                # 兼容旧存档里每段单独存的引导图片列表
+                g_items = []
+                h_seg = int(entry["head"])
+                safe0 = (h_seg + min(12, max(0, int(entry["delivered"]) - 5))) if h_seg > 0 else 0
+                span = max(1, seg_len - safe0)
+                cnt_g = len(res["guides"])
+                for gi, gf in enumerate(res["guides"]):
+                    f_loc = safe0 if cnt_g == 1 else min(seg_len - 1, safe0 + int(round(gi * (span - 1) / float(cnt_g - 1))))
+                    g_items.append({"image": _load_image(_input_path(gf)), "frame": f_loc, "file": gf})
+                guide_out = {"items": g_items}
+            else:
+                guide_out = {"items": []}
+
             if mode == MODE_FL:
                 first = _load_image(_input_path(res["first"])) if res["first"] else None
                 last = _load_image(_input_path(res["last"])) if res["last"] else None
-                log.info("[H3 多段输入] %s", make_report(res).splitlines()[0])
-                return pack_outputs(res["prompt"], [], [], [], [], guides, first, last, True)
+                log.info("[H3 多段输入] %s｜长度=%d帧，引导=%d个", make_report(res).splitlines()[0], seg_len, len(guide_out["items"]))
+                return pack_fl(res["prompt"], seg_len, first, last, guide_out)
+
             images = [_load_image(_input_path(f)) for f in files["img"]]
             videos, video_audios = [], []
             for f in files["vid"]:
@@ -1567,14 +1124,15 @@ class H3MultiSegmentInput:
                 videos.append(_load_video(p, edge, fps_in))
                 _sh = tuple(getattr(videos[-1], "shape", ()))
                 h3t_log(task, f"参考视频 {f}：最大边长={edge or '0（原样）'}，采样帧率={fps_in or '0（按 24）'} → 输出{_sh[2] if len(_sh) > 2 else '?'}×{_sh[1] if len(_sh) > 1 else '?'}，{_sh[0] if _sh else '?'} 帧")
-                # 参考视频自带的声音；视频没有音轨时为 None
                 video_audios.append(_load_audio(p, max_seconds=_REF_VIDEO_MAX_SECONDS))
             audios = [self._require_audio(f) for f in files["aud"]]
+            n_img, n_vid, n_aud = ref_max_counts(tl)
         except TimelineError as exc:
             raise ValueError(f"[H3 多段输入] 第 {seg} 段：{exc}") from None
 
-        log.info("[H3 多段输入] %s", make_report(res).splitlines()[0])
-        return pack_outputs(res["prompt"], images, videos, video_audios, audios, guides)
+        log.info("[H3 多段输入] %s｜长度=%d帧，图=%d，视频=%d，音频=%d，引导=%d个",
+                 make_report(res).splitlines()[0], seg_len, len(images), len(videos), len(audios), len(guide_out["items"]))
+        return pack_ref(res["prompt"], seg_len, images, videos, video_audios, audios, guide_out, n_img, n_vid, n_aud)
 
 
     # ------------------------------------------------------------------ 视频编辑模式
@@ -1700,6 +1258,20 @@ class H3MultiSegmentInput:
             return None
         reg = h3t_reg_load(task) or {}
         prev = (reg.get("segments") or {}).get(str(seg - 1)) or {}
+        tail_rel = prev.get("tail")
+        tail_path = h3t_abs(tail_rel) if tail_rel else None
+        if tail_path and os.path.isfile(tail_path):
+            try:
+                import numpy as np
+
+                with np.load(tail_path, allow_pickle=False) as z:
+                    arr = z["frames"]
+                if arr is not None and int(arr.shape[0]) >= head:
+                    img = torch.from_numpy(np.ascontiguousarray(arr[-head:])).float().div_(255.0)
+                    _vlog(task, f"段间衔接=图片引导：从第 {seg - 1} 段暂存尾帧读取最后 {head} 帧（{int(arr.shape[2])}×{int(arr.shape[1])}）")
+                    return {"image": img, "frame": 0, "file": f"（第 {seg - 1} 段最后 {head} 帧）"}
+            except Exception as exc:
+                _vlog(task, f"段间衔接=图片引导：读取第 {seg - 1} 段暂存尾帧失败（{exc}），改读片段视频。", logging.WARNING)
         rel = prev.get("video")
         if not rel or not os.path.isfile(h3t_abs(rel)):
             raise TimelineError(f"段间衔接=图片引导：找不到第 {seg - 1} 段已保存的片段（要先跑完并保存第 {seg - 1} 段，且「H3 视频合并」要接在后面）。")
@@ -1715,8 +1287,12 @@ class H3MultiSegmentInput:
         return {"image": img, "frame": 0, "file": f"（第 {seg - 1} 段最后 {head} 帧）"}
 
     @staticmethod
-    def _ve_guides(task, tl, plan, seg, total):
-        """引导点（整条视频第 f 帧）落在哪一段：只把落在当前这一段的点装进「引导」输出（图 + 段内帧号，从 0 数）。"""
+    def _ve_guides(task, tl, plan, seg, total, tag="[H3 视频编辑]"):
+        """引导点（整条时间轴第 f 帧）落在哪一段：只把落在当前这一段的点装进「引导」输出（图 + 段内帧号，从 0 数）。"""
+        def _glog(msg, lv=logging.INFO):
+            log.log(lv, "%s %s", tag, msg)
+            if task:
+                h3t_log(task, msg, lv)
         items, used = [], set()
         tail = H3MultiSegmentInput._ve_prev_tail(task, plan, seg)
         if tail is not None:
@@ -1727,22 +1303,33 @@ class H3MultiSegmentInput:
             if not file:
                 continue
             if f >= total:
-                _vlog(task, f"引导点 {k}：帧号 {f} 超出视频总帧数 {total}，已忽略。", logging.WARNING)
+                _glog(f"引导点 {k}：帧号 {f} 超出视频总帧数 {total}，已忽略。", logging.WARNING)
                 continue
             hit = next((e for e in plan if e["story_start"] <= f < e["story_end"]), None)
             if hit is None or hit["index"] != seg - 1:
                 continue
             local = f - hit["story_start"] + int(hit["head"])  # 本段采样是从「起点 - 重叠帧数」开始的
+            h_seg = int(hit["head"])
+            if h_seg > 0:
+                min_gap = min(12, max(0, int(hit["delivered"]) - 5))
+                safe_local = h_seg + min_gap
+                if local < safe_local:
+                    old_f, old_local = f, local
+                    local = safe_local
+                    f = hit["story_start"] + min_gap
+                    _glog(f"🛡 防呆调整：引导点 {k} 原在第 {old_f} 帧（本段第 {old_local} 帧，紧贴上一段衔接区易闪烁），已自动后移到第 {f} 帧（本段第 {local} 帧）", logging.WARNING)
+            while local in used and local + 1 < int(hit["sampled"]):
+                local += 1
             if local in used:
-                _vlog(task, f"引导点 {k}：本段第 {local} 帧已经有引导图了，这一个已忽略。", logging.WARNING)
+                _glog(f"引导点 {k}：本段第 {local} 帧已经有引导图了，这一个已忽略。", logging.WARNING)
                 continue
             used.add(local)
             img = _load_image(_input_path(file))
-            _vlog(task, f"引导点 {k}：{file}，尺寸 {tuple(getattr(img, 'shape', ()))}，整条视频第 {f} 帧 = 本段第 {local} 帧（从 0 数）")
+            _glog(f"引导点 {k}：{file}，尺寸 {tuple(getattr(img, 'shape', ()))}，整条视频第 {f} 帧 = 本段第 {local} 帧（从 0 数）")
             items.append({"image": img, "frame": local, "file": file})
         items.sort(key=lambda x: x["frame"])
         if not items:
-            _vlog(task, "这一段没有引导点。")
+            _glog("这一段没有引导点。")
         return {"items": items}
 
     @staticmethod
@@ -1905,6 +1492,914 @@ def _submit_all(bases, data):
     return {"ok": True, "task": task, "ids": [p for _s, p in jobs], "segs": [s for s, _p in jobs], "log": h3t_log_path(task)}
 
 
+_MEDIA_EXTS = {
+    "img": {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".avif", ".tiff", ".tif"},
+    "vid": {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"},
+    "aud": {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".wma"},
+}
+_SKIP_MEDIA_DIRS = {"__pycache__", "temp", "tmp", "h3_latent_chain", "h3_tasks", "h3_logs", "片段"}
+_MEDIA_CACHE_LOCK = threading.Lock()
+_IMG_DIM_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+_INPUT_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cache_put(cache: dict, key, value, limit: int = 4000):
+    with _MEDIA_CACHE_LOCK:
+        if len(cache) >= limit:
+            for k in list(cache)[: limit // 2]:
+                cache.pop(k, None)
+        cache[key] = value
+
+
+def _cached_image_dims(full: str, mtime_ns: int, size: int) -> tuple[int, int]:
+    with _MEDIA_CACHE_LOCK:
+        return _IMG_DIM_CACHE.get((full, mtime_ns, size), (0, 0))
+
+
+def _probe_image_dims(full: str, mtime_ns: int, size: int) -> tuple[int, int]:
+    key = (full, mtime_ns, size)
+    with _MEDIA_CACHE_LOCK:
+        cached = _IMG_DIM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dims = (0, 0)
+    try:
+        from PIL import Image
+
+        with Image.open(full) as im:
+            w, h = int(im.size[0]), int(im.size[1])
+            try:
+                if im.getexif().get(274) in (5, 6, 7, 8):
+                    w, h = h, w
+            except Exception:
+                pass
+            dims = (w, h)
+    except Exception:
+        dims = (0, 0)
+    _cache_put(_IMG_DIM_CACHE, key, dims)
+    return dims
+
+
+def _scan_media_dir(root_dir: str, source: str, exts: set[str], is_img: bool) -> list[dict]:
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    root = os.path.realpath(root_dir)
+    out: list[dict] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for ent in entries:
+            nm = ent.name
+            if nm.startswith("."):
+                continue
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    if nm not in _SKIP_MEDIA_DIRS:
+                        stack.append(ent.path)
+                    continue
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            low = nm.lower()
+            if low.endswith((".tmp", ".part.mp4", ".mux.mp4")):
+                continue
+            if os.path.splitext(low)[1] not in exts:
+                continue
+            try:
+                st = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            rel = os.path.relpath(ent.path, root).replace(os.sep, "/")
+            sub = os.path.dirname(rel).replace("\\", "/")
+            if is_img:
+                w, h = (
+                    _cached_image_dims(ent.path, int(st.st_mtime_ns), int(st.st_size))
+                    if source == "output"
+                    else _probe_image_dims(ent.path, int(st.st_mtime_ns), int(st.st_size))
+                )
+            else:
+                w, h = (0, 0)
+            out.append({
+                "value": f"{rel} [output]" if source == "output" else rel,
+                "rel": rel,
+                "name": nm,
+                "subfolder": "" if sub == "." else sub,
+                "source": source,
+                "size": int(st.st_size),
+                "mtime": float(st.st_mtime),
+                "w": w,
+                "h": h,
+            })
+    return out
+
+
+def _list_media(kind: str) -> dict:
+    import folder_paths
+
+    k = kind if kind in _MEDIA_EXTS else "img"
+    exts = _MEDIA_EXTS[k]
+    is_img = k == "img"
+    items = _scan_media_dir(folder_paths.get_input_directory(), "input", exts, is_img)
+    items.extend(_scan_media_dir(folder_paths.get_output_directory(), "output", exts, is_img))
+    items.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+    return {"ok": True, "kind": k, "items": items[:2000]}
+
+
+def _file_sha256(full: str, mtime_ns: int, size: int) -> str:
+    key = (full, mtime_ns, size)
+    with _MEDIA_CACHE_LOCK:
+        cached = _INPUT_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with open(full, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    _cache_put(_INPUT_HASH_CACHE, key, digest)
+    return digest
+
+
+def _safe_upload_name(raw_name: str) -> str:
+    nm = os.path.basename(str(raw_name or "").replace("\\", "/").strip())
+    nm = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", nm).strip(". ")
+    return nm or "upload.bin"
+
+
+def _save_dedup_upload(raw_name: str, data: bytes) -> dict:
+    import folder_paths
+    import uuid
+
+    base = os.path.realpath(folder_paths.get_input_directory())
+    os.makedirs(base, exist_ok=True)
+    clean_name = _safe_upload_name(raw_name)
+    size = len(data)
+    digest = hashlib.sha256(data).hexdigest()
+
+    matches: list[str] = []
+    stack = [base]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for ent in entries:
+            nm = ent.name
+            if nm.startswith("."):
+                continue
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    if nm not in _SKIP_MEDIA_DIRS:
+                        stack.append(ent.path)
+                    continue
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+                st = ent.stat(follow_symlinks=False)
+                if int(st.st_size) != size:
+                    continue
+                if _file_sha256(ent.path, int(st.st_mtime_ns), size) == digest:
+                    matches.append(os.path.relpath(ent.path, base).replace(os.sep, "/"))
+            except OSError:
+                continue
+
+    if matches:
+        matches.sort(key=lambda r: (0 if os.path.basename(r) == clean_name else 1, len(r), r))
+        rel = matches[0]
+        sub = os.path.dirname(rel).replace("\\", "/")
+        return {
+            "ok": True,
+            "value": rel,
+            "name": os.path.basename(rel),
+            "subfolder": "" if sub == "." else sub,
+            "reused": True,
+        }
+
+    stem, ext = os.path.splitext(clean_name)
+    target_name = clean_name
+    idx = 1
+    while os.path.exists(os.path.join(base, target_name)):
+        target_name = f"{stem}_{idx}{ext}"
+        idx += 1
+    dest = os.path.join(base, target_name)
+    tmp = os.path.join(base, f".h3tmp_{uuid.uuid4().hex}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    try:
+        st = os.stat(dest)
+        _cache_put(_INPUT_HASH_CACHE, (dest, int(st.st_mtime_ns), int(st.st_size)), digest)
+    except OSError:
+        pass
+    return {"ok": True, "value": target_name, "name": target_name, "subfolder": "", "reused": False}
+
+
+
+# --------------------------------------------------------------------------- AI 一键拆段（复用 _shared.py 服务商与 Key）
+_H3_STRUCT_6_KEYS = (
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+_H3_STRUCT_3_KEYS = (
+    "integrated_multimodal_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+_SHOT_TS_RE = re.compile(r"(\[Shot\s+\d+\]\s+At\s+)(\d{2}):(\d{2})\.(\d{3})", re.IGNORECASE)
+
+
+def _load_shared_module():
+    import importlib.util
+    import sys
+
+    for mod_name in ("_shared", "comfy_custom_nodes._shared"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "call_ai"):
+            return mod
+    try:
+        import _shared as mod
+
+        if hasattr(mod, "call_ai"):
+            return mod
+    except Exception:
+        pass
+    try:
+        from . import _shared as mod
+
+        if hasattr(mod, "call_ai"):
+            return mod
+    except Exception:
+        pass
+    here = os.path.dirname(os.path.abspath(__file__))
+    shared_path = os.path.join(here, "_shared.py")
+    if os.path.isfile(shared_path):
+        spec = importlib.util.spec_from_file_location("_h3_shared_fallback", shared_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError("找不到 _shared.py（无法读取 ai_prompt_keys.json 里的 AI 服务商配置）。")
+
+
+def _list_ai_providers() -> dict:
+    shared = _load_shared_module()
+    all_p = shared.get_all_providers()
+    items = []
+    for name, cfg in all_p.items():
+        if cfg.get("style") == "mt":
+            continue
+        has_key = bool(shared.load_key(name))
+        items.append({
+            "name": name,
+            "default_model": str(cfg.get("model") or ""),
+            "vision": bool(cfg.get("vision", False)),
+            "domestic": bool(cfg.get("domestic", False)),
+            "has_key": has_key,
+        })
+    return {"ok": True, "providers": items}
+
+
+def _fetch_ai_models(provider: str, proxy: str = "") -> dict:
+    shared = _load_shared_module()
+    all_p = shared.get_all_providers()
+    if provider not in all_p:
+        return {"ok": False, "error": f"未知服务商：{provider}"}
+    cfg = all_p[provider]
+    if cfg.get("style") == "mt":
+        return {"ok": False, "error": f"{provider} 是机器翻译，不支持拆段。"}
+    key = shared.load_key(provider)
+    if not key:
+        return {"ok": False, "error": f"没有找到 {provider} 的 API Key，请先在 ai_prompt_keys.json 填写。"}
+    try:
+        models = shared.fetch_models(provider, key, proxy or "")
+        if not models:
+            return {"ok": False, "error": "接口没有返回可用模型。"}
+        return {"ok": True, "models": models, "default": str(cfg.get("model") or "")}
+    except Exception as exc:
+        adv = shared.advice(str(exc))
+        return {"ok": False, "error": str(exc) + (f"\n建议：{adv}" if adv else "")}
+
+
+def _parse_h3_structured(text: str) -> dict | None:
+    """解析 H3 官方 6 段式（全参考/动作迁移）或 3 段式提示词；非结构化文本返回 None。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if "subject_definitions:" in low and "detailed_description:" in low:
+        keys = _H3_STRUCT_6_KEYS
+        kind = "6part"
+    elif "integrated_multimodal_description:" in low:
+        keys = _H3_STRUCT_3_KEYS
+        kind = "3part"
+    else:
+        return None
+
+    pat = re.compile(
+        r"(?mi)^(" + "|".join(re.escape(k) for k in keys) + r")\s*:(.*)$"
+    )
+    matches = list(pat.finditer(s))
+    if not matches:
+        return None
+
+    prefix = s[: matches[0].start()].strip()
+    sections: dict[str, str] = {}
+    for idx, m in enumerate(matches):
+        k = m.group(1).lower()
+        tail_same_line = m.group(2).strip()
+        body_start = m.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(s)
+        body_rest = s[body_start:body_end].strip()
+        if tail_same_line and body_rest:
+            val = tail_same_line + "\n" + body_rest
+        else:
+            val = tail_same_line or body_rest
+        sections[k] = val.strip()
+
+    if kind == "6part" and not sections.get("detailed_description"):
+        return None
+    if kind == "3part" and not sections.get("integrated_multimodal_description"):
+        return None
+    return {"kind": kind, "prefix": prefix, "sections": sections}
+
+
+def _detect_split_mode(text: str, n_segs: int, requested: str = "auto") -> str:
+    req = str(requested or "auto").strip().lower()
+    if req in ("brief_expand", "story_split", "h3_struct"):
+        return req
+    if _parse_h3_structured(text) is not None:
+        return "h3_struct"
+    s = (text or "").strip()
+    clauses = [c for c in re.split(r"[，,。！？!?\n；;]+", s) if c.strip()]
+    has_ts = bool(re.search(r"(\[Shot\s*\d+\]|\d+\s*[-~～到至]\s*\d+\s*秒|\d{1,2}:\d{2})", s, re.IGNORECASE))
+    if not has_ts and len(s) <= 45 and len(clauses) <= 3:
+        return "brief_expand"
+    return "story_split"
+
+
+def _clamp_shot_timestamps(desc: str, max_sec: float) -> str:
+    """校正段内 [Shot N] At MM:SS.mmm 时间戳：保证严格递增且不超过本段时长上限。"""
+    if not desc:
+        return desc
+    cap = max(0.5, float(max_sec) - 0.15)
+    prev_t = 0.0
+
+    def repl(m: re.Match) -> str:
+        nonlocal prev_t
+        mm, ss, ms = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        t = mm * 60.0 + ss + ms / 1000.0
+        if t > cap:
+            t = cap
+        if t <= prev_t and prev_t < cap:
+            t = min(cap, prev_t + 0.25)
+        prev_t = t
+        nm = int(t // 60)
+        ns = int(t % 60)
+        nms = int(round((t - int(t)) * 1000)) % 1000
+        return f"{m.group(1)}{nm:02d}:{ns:02d}.{nms:03d}"
+
+    out = _SHOT_TS_RE.sub(repl, desc)
+    # 强制 [Shot 1] 不带 At MM:SS.mmm
+    out = re.sub(r"\[Shot\s+1\]\s+At\s+\d{2}:\d{2}\.\d{3}\s*,?\s*", "[Shot 1] ", out, count=1, flags=re.IGNORECASE)
+    return out.strip()
+
+
+def _normalize_split_segments(raw_segs: list) -> list[dict]:
+    if not isinstance(raw_segs, list) or not raw_segs:
+        raise ValueError("缺少分段规划信息（segments 不能为空）。")
+    if len(raw_segs) > SEG_PROMPT_MAX:
+        raise ValueError(f"最多支持拆分为 {SEG_PROMPT_MAX} 段（当前 {len(raw_segs)} 段）。")
+    out = []
+    pos = 0
+    for i, item in enumerate(raw_segs):
+        d = item if isinstance(item, dict) else {}
+        head = max(0, int(d.get("head") or 0))
+        sampled = max(5, int(d.get("sampled") or SYNTH_DEFAULT_FRAMES))
+        delivered = max(1, int(d.get("delivered") or max(1, sampled - head)))
+        story_start = int(d["story_start"]) if "story_start" in d and d["story_start"] is not None else pos
+        story_end = int(d["story_end"]) if "story_end" in d and d["story_end"] is not None else (story_start + delivered)
+        join = str(d.get("join") or ("硬切" if i == 0 or head == 0 else "复制"))
+        seg_no = int(d.get("index") or (i + 1))
+        out.append({
+            "index": seg_no,
+            "local_index": i + 1,
+            "sampled": sampled,
+            "head": head,
+            "delivered": delivered,
+            "story_start": story_start,
+            "story_end": story_end,
+            "join": join,
+            "win_start_sec": max(0.0, (story_start - head) / float(H3T_VE_FPS)),
+            "win_end_sec": story_end / float(H3T_VE_FPS),
+            "dur_sec": sampled / float(H3T_VE_FPS),
+            "overlap_sec": head / float(H3T_VE_FPS),
+        })
+        pos = story_end
+    return out
+
+
+def _format_segment_table(segs: list[dict]) -> str:
+    lines = []
+    for s in segs:
+        ov = (
+            f"前 {s['overlap_sec']:.2f} 秒（{s['head']} 帧）锁死衔接第 {s['index'] - 1} 段结尾，新生成 {s['delivered'] / float(H3T_VE_FPS):.2f} 秒"
+            if s["head"] > 0 and s["index"] > 1
+            else f"本段为{'开场首段' if s['index'] == 1 else '硬切新镜头'}，无重叠区"
+        )
+        lines.append(
+            f"- 第 {s['index']} 段：覆盖成片 {s['win_start_sec']:.2f}s ~ {s['win_end_sec']:.2f}s"
+            f"（本段采样总长 {s['dur_sec']:.2f} 秒 / {s['sampled']} 帧，衔接={s['join']}，{ov}）"
+        )
+    return "\n".join(lines)
+
+
+def _extract_split_json(raw: str) -> dict:
+    s = (raw or "").strip()
+    s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*```$", "", s).strip()
+    a, b = s.find("{"), s.rfind("}")
+    if a < 0 or b <= a:
+        raise ValueError("AI 返回里没有找到有效的 JSON 对象。")
+    body = s[a : b + 1]
+    try:
+        obj = json.loads(body, strict=False)
+    except Exception as exc:
+        raise ValueError(f"AI 返回的 JSON 解析失败：{exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("AI 返回的最外层不是 JSON 对象。")
+    return obj
+
+
+def _build_split_prompts(
+    text: str,
+    segs: list[dict],
+    split_mode: str,
+    gen_mode: str,
+    parsed_h3: dict | None,
+    has_vision: bool,
+    write_mode: str = "replace_all",
+    prev_seg_prompt: str = "",
+    next_seg_prompt: str = "",
+    existing_global: str = "",
+    media_info: dict | None = None,
+) -> tuple[str, str]:
+    n = len(segs)
+    first_no, last_no = segs[0]["index"], segs[-1]["index"]
+    total_sec = segs[-1]["win_end_sec"] - segs[0]["win_start_sec"]
+    seg_table = _format_segment_table(segs)
+    mi = media_info if isinstance(media_info, dict) else {}
+    img_items = mi.get("images") or []
+    vid_items = mi.get("videos") or []
+    aud_items = mi.get("audios") or []
+    vis_labels = mi.get("vision_labels") or []
+
+    media_lines = []
+    if img_items:
+        media_lines.append(
+            "可用图片素材："
+            + "；".join(
+                f"{it['tag']}（{it['name']}）" if it.get("tag") else f"{it.get('label', '参考图')}（{it['name']}）"
+                for it in img_items
+            )
+        )
+    if vid_items:
+        media_lines.append(
+            "可用视频素材："
+            + "；".join(f"{it['tag']}（{it['name']}）" for it in vid_items if it.get("tag"))
+        )
+    if aud_items:
+        media_lines.append(
+            "可用音频素材："
+            + "；".join(f"{it['tag']}（{it['name']}）" for it in aud_items if it.get("tag"))
+        )
+
+    vision_parts = []
+    if media_lines:
+        vision_parts.append(
+            "【时间轴已挂载的素材与标签清单】\n"
+            + "\n".join(media_lines)
+            + "\n标签保留铁律：凡用户在想法里写到的 <Picture N> / <Video N> / <Audio N> 标签，必须在 global_prompt 和相关分段的提示词中原样保留对应标签（例如用户写「<Picture 2> 的女孩在 <Picture 1> 里跳舞」，每段都要让下游明确知道谁是 <Picture 2>、场景是 <Picture 1>）；严禁编造上述清单以外的编号。"
+        )
+    if has_vision:
+        if vis_labels:
+            vision_parts.append(
+                f"你同时看到了用户勾选发来的 {len(vis_labels)} 张参考图（{'、'.join(vis_labels)}）："
+                "请逐张看清每张图里的人物外貌、服装、发型、场景与道具（分清哪张是场景图、哪张是人物图/多视图），"
+                "严格按每张图的真实内容与用户指派的角色来编排动作，确保动作与服装/环境物理自洽。"
+            )
+        else:
+            vision_parts.append(
+                "你同时看到了用户时间轴里的参考图：请先看清图中人物穿着、发型与场景，确保编排的动作和节奏与服装/环境物理自洽。"
+            )
+    vision_note = "\n\n".join(vision_parts)
+    ctx_parts = []
+    if write_mode in ("append", "range"):
+        ctx_parts.append(
+            f"【分幕追加/局部重写】本次只生成第 {first_no}~{last_no} 段（共 {n} 段），前面已有分段保持不变。"
+        )
+        if prev_seg_prompt:
+            ctx_parts.append(
+                f"【紧邻前一段（第 {first_no - 1} 段）内容，必须首尾自然承接】\n{prev_seg_prompt.strip()}\n"
+                f"要求：你生成的第 1 项（即全片第 {first_no} 段）开头必须先用简短半句自然承接第 {first_no - 1} 段结尾的姿态/场景（特别是重叠区），"
+                "如果是转场出门或切换新场景，写出合理的过渡动作（如转身走向门口、推门走出等），绝不生硬跳变。"
+            )
+        if next_seg_prompt:
+            ctx_parts.append(
+                f"【紧邻后一段（第 {last_no + 1} 段）内容，结尾请自然过渡过去】\n{next_seg_prompt.strip()}"
+            )
+        if existing_global:
+            ctx_parts.append(
+                f"【当前已有的全局提示词】\n{existing_global.strip()}\n"
+                "关于输出的 global_prompt：如果本次新剧情换了地点或光线（例如从室内客厅走到室外街头），"
+                "请输出一版【跨场景兼容的新 global_prompt】（只保留全片不变的人物外貌、服装与统一画风，删掉旧的单一房间/室内灯光词，避免前后场景打架）；"
+                "如果场景未变，沿用原全局设定即可。"
+            )
+    act_ctx = "\n\n".join(ctx_parts)
+
+    if split_mode == "h3_struct" and parsed_h3 is not None:
+        kind = parsed_h3["kind"]
+        sec = parsed_h3["sections"]
+        sys_msg = (
+            "你是资深 MiniMax H3 视频提示词拆段工程师。用户提供了一份完整长视频的 H3 官方结构化提示词，"
+            f"现在需要将其保真拆分为 {n} 个连续分段（每段独立生成后再拼接）。\n"
+            "注意：不变的头部设定（subject_definitions / retention_analysis / non_diegetic_music）已由程序逐字锁定，"
+            "你只需要按每段的真实时间窗拆写动态变化的段落。\n"
+            "【硬性规则】\n"
+            "1. 严格按下面给出的每段覆盖时间窗分配动作与情节，不遗漏原提示词里的关键动作、表情和台词。\n"
+            "2. 重叠衔接：凡标注了「前 X.XX 秒锁死衔接上段结尾」的分段，该段正文 [Shot 1] 开头必须先用 1 句自然承接上一段结尾那 X.XX 秒的动作与机位状态，再进入新动作，且前 (重叠秒数 + 0.5) 秒内不要切镜。\n"
+            "3. 时间戳归零重算：每一段正文都必须以 `[Shot 1]` 开头（[Shot 1] 不带时间戳）；如果本段内部有切镜，后续 `[Shot 2] At MM:SS.mmm, ...` 的时间必须换算为相对于本段 00:00.000 的时间，且严格小于本段采样总长。\n"
+            "4. 保留原提示词中的所有标签（<Subject N>、<Picture N>、<Video N>、<Audio N>、(S1)、<d>...</d>），严禁发明未定义的编号。\n"
+            "5. 只输出一个纯 JSON 对象（不要 markdown 代码块、不要额外解释）：\n"
+            + (
+                '{"segments": [{"summary": "本段英文 summary（保留开头的方括号任务类型前缀）", '
+                '"description": "本段英文 detailed_description（含风格前导句 + [Shot 1] ...）", '
+                '"soundscape": "本段英文 overall_soundscape"}, ...], "note": "一句中文说明拆段依据"}'
+                if kind == "6part"
+                else '{"segments": [{"description": "本段英文 integrated_multimodal_description（以 [Shot 1] 开头）", '
+                '"soundscape": "本段英文 overall_soundscape"}, ...], "note": "一句中文说明拆段依据"}'
+            )
+            + f"\nsegments 数组长度必须正好为 {n}。"
+        )
+        usr_parts = [
+            f"生成模式：{gen_mode}；总时长约 {total_sec:.2f} 秒，共 {n} 段：\n{seg_table}",
+        ]
+        if act_ctx:
+            usr_parts.append(act_ctx)
+        if vision_note:
+            usr_parts.append(vision_note)
+        if kind == "6part":
+            usr_parts.append("【已锁定的 subject_definitions（只读参考，勿改编号）】\n" + sec.get("subject_definitions", ""))
+            if sec.get("summary"):
+                usr_parts.append("【原始 summary】\n" + sec["summary"])
+            usr_parts.append("【原始 detailed_description】\n" + sec.get("detailed_description", ""))
+        else:
+            usr_parts.append("【原始 integrated_multimodal_description】\n" + sec.get("integrated_multimodal_description", ""))
+        if sec.get("overall_soundscape"):
+            usr_parts.append("【原始 overall_soundscape】\n" + sec["overall_soundscape"])
+        return sys_msg, "\n\n".join(usr_parts)
+
+    if split_mode == "brief_expand":
+        sys_msg = (
+            "你是资深短视频导演兼动作编导。用户只给了一两句很简短的想法，需要你帮他规划成 "
+            f"{n} 个前后连贯的分段中文大白话分镜。\n"
+            "【重要背景】你拆出来的每一段中文大白话，都会直接交给工作流下游的「视频提示词（AI当导演）」节点去扩写成专业英文提示词，\n"
+            "所以你绝对不要写英文、不要写 subject_definitions / [Shot 1] / 英文运镜术语，只输出自然通顺、画面感强的纯中文大白话！\n"
+            "【核心规则】\n"
+            "1. 先定死具体类型放进 global_prompt（≤ 120 字）：如果用户只说了宽泛词（如「跳舞」「非常性感」「打球」「做饭」），"
+            "必须先选定一种明确具体的风格/类型（如「慢节奏爵士独舞」「古风柔美团扇舞」），写清全片统一的气质、节奏、人物服装与光影不变基调，避免后几段跑偏或串风格。\n"
+            "2. 按「起 → 承 → 转 → 合」编排动作递进，每段只安排 1~2 个具体看得见的身体动作（适配每段 3.5~5 秒时长，动作太多模型会糊手脚）。\n"
+            "3. 把抽象形容词落成真实肢体细节与眼神互动（重心移动、手部轨迹、转身、回眸、发丝与衣摆随动），不要空喊「非常性感」「优雅地」。\n"
+            "4. 首尾咬合防跳变：凡标注「前 X.XX 秒锁死衔接上段结尾」的分段，上一段结尾必须给出清晰的落点姿态，下一段开头第一句用简短一句（如「紧接上段结尾轻撩长发与轻摆肩胯的姿态，……」"
+            "）自然承接那个状态再继续推进新动作；若标注「硬切」，则可切换新动作节拍。\n"
+            "5. 原样保留用户写到的任何素材引用（如 <Picture 1>、[[c:img:1]]、图1 等），不要删改。\n"
+            f"6. 只输出一个纯 JSON 对象（不要 markdown 代码块、不要多余解释），segments 数组长度必须正好为 {n}：\n"
+            '{"global_prompt": "全片不变的风格/类型/氛围设定（纯中文，≤120字）", '
+            '"segments": ["第1段中文大白话", "第2段中文大白话", ...], '
+            '"note": "一句话说明你定下的具体类型与各段节奏编排"}'
+        )
+        usr_parts = [
+            f"当前生成模式：{gen_mode}；本次规划第 {first_no}~{last_no} 段（共 {n} 段，本幕总长约 {total_sec:.2f} 秒）：\n{seg_table}",
+            f"用户本幕的简短想法：\n{text.strip()}",
+        ]
+        if act_ctx:
+            usr_parts.append(act_ctx)
+        if vision_note:
+            usr_parts.append(vision_note)
+        return sys_msg, "\n\n".join(usr_parts)
+
+    # story_split：较长剧情/多句大白话按重叠时间窗忠实切分
+    sys_msg = (
+        f"你是视频分镜拆段助手。用户提供了一段完整视频的描述，需要按时间顺序忠实拆分为 {n} 个连续分段。\n"
+        "【重要背景】拆分结果会填入多段工作流，并可能交由下游的「视频提示词（AI当导演）」节点继续扩写；\n"
+        "因此请保持与用户原文一致的语言风格（中文大白话就输出纯中文大白话），不要擅自转成英文，也不要添加 subject_definitions / [Shot 1] 等模板外壳。\n"
+        "【核心规则】\n"
+        "1. 提炼不变设定进 global_prompt（≤ 120 字）：只放全片共通的人物外貌/服装/场景/画风基调，不要把后面某一段才发生的动作写进 global_prompt。\n"
+        "2. 按各段实际有效新生成时长比例，把原剧情中的所有动作、情绪变化、对话和场景推进均匀且忠实地分配到第 1~N 段，不漏掉用户写到的细节，也不要凭空瞎编无关情节。\n"
+        "3. 首尾咬合：凡标注「前 X.XX 秒锁死衔接上段结尾」的分段，该段开头先用简短半句交代承接上一段结尾的状态（如「紧接上段结尾……，」），再写本段的新动作。\n"
+        "4. 原样保留用户文本里的所有素材标签（<Picture N>、<Video N>、<Audio N>、[[c:img:N]]、图1 等）。\n"
+        f"5. 只输出一个纯 JSON 对象（不要 markdown 代码块、不要额外解释），segments 数组长度必须正好为 {n}：\n"
+        '{"global_prompt": "全片不变设定（≤120字）", '
+        '"segments": ["第1段内容", "第2段内容", ...], '
+        '"note": "一句话说明拆分思路"}'
+    )
+    usr_parts = [
+        f"当前生成模式：{gen_mode}；本次规划第 {first_no}~{last_no} 段（共 {n} 段，本幕总长约 {total_sec:.2f} 秒）：\n{seg_table}",
+        f"用户本幕完整提示词：\n{text.strip()}",
+    ]
+    if act_ctx:
+        usr_parts.append(act_ctx)
+    if vision_note:
+        usr_parts.append(vision_note)
+    return sys_msg, "\n\n".join(usr_parts)
+
+
+def _reassemble_h3_segment(parsed_h3: dict, seg_obj: dict, seg_info: dict) -> str:
+    """用 Python 锁死的头部/尾段 + AI 拆出的本段动态正文，拼出 100% 合法的 H3 提示词。"""
+    kind = parsed_h3["kind"]
+    sec = parsed_h3["sections"]
+    prefix = parsed_h3.get("prefix", "")
+    desc = _clamp_shot_timestamps(str(seg_obj.get("description") or "").strip(), seg_info["dur_sec"])
+    snd = str(seg_obj.get("soundscape") or sec.get("overall_soundscape") or "N/A").strip()
+    mus = str(sec.get("non_diegetic_music") or "N/A").strip()
+
+    if kind == "6part":
+        summ = str(seg_obj.get("summary") or sec.get("summary") or "").strip()
+        head = (prefix + "\n") if prefix else ""
+        parts = [
+            head + "subject_definitions:\n" + sec.get("subject_definitions", "").strip(),
+            "summary:\n" + summ,
+            "retention_analysis:\n" + sec.get("retention_analysis", "").strip(),
+            "detailed_description:\n" + desc,
+            "overall_soundscape:\n" + snd,
+            "non_diegetic_music:\n" + mus,
+        ]
+        return "\n\n".join(parts)
+
+    # 3part：只有第 1 段保留首帧对齐指令（第 2 段起开头由潜空间前缀复制锁死，不是 0.00s 参考图）
+    parts = []
+    if prefix and seg_info["index"] == 1:
+        parts.append(prefix)
+    parts.append("integrated_multimodal_description: " + desc)
+    parts.append("overall_soundscape: " + snd)
+    parts.append("non_diegetic_music: " + mus)
+    return "\n\n".join(parts)
+
+
+def _split_prompt_with_ai(data: dict) -> dict:
+    """核心 AI 一键拆段接口逻辑（同步执行，供 /h3/split_prompt 放到线程池调用）。"""
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "请求参数必须是 JSON 对象。"}
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "请先输入要拆分的提示词或想法。"}
+
+    try:
+        segs = _normalize_split_segments(data.get("segments") or [])
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    n = len(segs)
+    gen_mode = str(data.get("gen_mode") or MODE_REF)
+    mode_req = str(data.get("mode") or "auto")
+    split_mode = _detect_split_mode(text, n, mode_req)
+    parsed_h3 = _parse_h3_structured(text) if split_mode == "h3_struct" else None
+    if split_mode == "h3_struct" and parsed_h3 is None:
+        # 用户强选 H3 结构拆段但输入不是结构化文本，自动按 story_split 处理并提示
+        split_mode = "story_split"
+
+    shared = _load_shared_module()
+    all_p = shared.get_all_providers()
+    provider = str(data.get("provider") or "").strip()
+    if not provider or provider not in all_p or all_p[provider].get("style") == "mt":
+        # 自动挑第一个配了 Key 的非 MT 服务商
+        for pname, pcfg in all_p.items():
+            if pcfg.get("style") != "mt" and shared.load_key(pname):
+                provider = pname
+                break
+    if not provider or provider not in all_p:
+        return {"ok": False, "error": "没有可用的 AI 服务商，请先在 ai_prompt_keys.json 填写至少一个大模型的 API Key。"}
+
+    cfg = all_p[provider]
+    key = shared.load_key(provider)
+    if not key:
+        return {"ok": False, "error": f"没有找到 {provider} 的 API Key，请在 ai_prompt_keys.json 填写。"}
+
+    model = str(data.get("model") or "").strip()
+    proxy = str(data.get("proxy") or "").strip()
+    use_vision = bool(data.get("use_vision", True))
+    raw_ref_images = data.get("ref_images")
+    norm_images: list[dict] = []
+    if isinstance(raw_ref_images, list):
+        for idx_i, item in enumerate(raw_ref_images[:9], 1):
+            if isinstance(item, str):
+                f_rel = item.strip()
+                if f_rel:
+                    norm_images.append({
+                        "index": idx_i,
+                        "file": f_rel,
+                        "tag": f"<Picture {idx_i}>",
+                        "label": f"参考图{idx_i}",
+                        "name": os.path.basename(_split_media_ref(f_rel)[0]),
+                        "vision": True,
+                    })
+            elif isinstance(item, dict):
+                f_rel = str(item.get("file") or "").strip()
+                if not f_rel:
+                    continue
+                n_idx = int(item.get("index") or idx_i)
+                tag = str(item.get("tag") if item.get("tag") is not None else f"<Picture {n_idx}>").strip()
+                lbl = str(item.get("label") or (f"参考图{n_idx}" if tag else "参考图")).strip()
+                norm_images.append({
+                    "index": n_idx,
+                    "file": f_rel,
+                    "tag": tag,
+                    "label": lbl,
+                    "name": os.path.basename(_split_media_ref(f_rel)[0]),
+                    "vision": bool(item.get("vision", True)),
+                })
+    else:
+        ref_image = str(data.get("ref_image") or "").strip()
+        if ref_image:
+            norm_images.append({
+                "index": 1,
+                "file": ref_image,
+                "tag": "<Picture 1>" if gen_mode != MODE_FL else "",
+                "label": "参考图1" if gen_mode != MODE_FL else "首帧图",
+                "name": os.path.basename(_split_media_ref(ref_image)[0]),
+                "vision": True,
+            })
+
+    norm_videos: list[dict] = []
+    for idx_v, item in enumerate((data.get("ref_videos") or [])[:4], 1):
+        if isinstance(item, dict):
+            n_idx = int(item.get("index") or idx_v)
+            f_rel = str(item.get("file") or "").strip()
+            norm_videos.append({
+                "index": n_idx,
+                "tag": str(item.get("tag") or f"<Video {n_idx}>").strip(),
+                "name": str(item.get("name") or (os.path.basename(_split_media_ref(f_rel)[0]) if f_rel else f"视频{n_idx}")),
+            })
+
+    norm_audios: list[dict] = []
+    for idx_a, item in enumerate((data.get("ref_audios") or [])[:4], 1):
+        if isinstance(item, dict):
+            n_idx = int(item.get("index") or idx_a)
+            f_rel = str(item.get("file") or "").strip()
+            norm_audios.append({
+                "index": n_idx,
+                "tag": str(item.get("tag") or f"<Audio {n_idx}>").strip(),
+                "name": str(item.get("name") or (os.path.basename(_split_media_ref(f_rel)[0]) if f_rel else f"音频{n_idx}")),
+            })
+
+    image_b64_list: list[tuple] = []
+    vision_labels: list[str] = []
+    if use_vision and norm_images and cfg.get("vision", False):
+        for it in norm_images:
+            if not it.get("vision", True):
+                continue
+            try:
+                img_t = _load_image(_input_path(it["file"]))
+                b64, _o, _n = shared.img_to_b64(img_t)
+                if it.get("tag", "").startswith("<Picture "):
+                    image_b64_list.append((int(it["index"]), b64))
+                    vision_labels.append(f"{it['tag']}({it['name']})")
+                else:
+                    lbl_txt = f"{it['label']}（{it['name']}，仅辅助看图，不要写成 <Picture N>）"
+                    image_b64_list.append((lbl_txt, b64))
+                    vision_labels.append(f"{it['label']}({it['name']})")
+            except Exception as exc:
+                log.warning("[H3 AI拆段] 读取参考图 %s 失败，跳过该图：%s", it["file"], exc)
+    image_b64 = image_b64_list or None
+    used_vision = bool(image_b64_list)
+    media_info = {
+        "images": norm_images,
+        "videos": norm_videos,
+        "audios": norm_audios,
+        "vision_labels": vision_labels,
+    }
+
+    write_mode = str(data.get("write_mode") or "replace_all").strip()
+    if write_mode not in ("replace_all", "append", "range"):
+        write_mode = "replace_all"
+    prev_seg_prompt = str(data.get("prev_seg_prompt") or "").strip()
+    next_seg_prompt = str(data.get("next_seg_prompt") or "").strip()
+    existing_global = str(data.get("existing_global") or "").strip()
+    sys_msg, user_msg = _build_split_prompts(
+        text, segs, split_mode, gen_mode, parsed_h3, used_vision,
+        write_mode=write_mode,
+        prev_seg_prompt=prev_seg_prompt,
+        next_seg_prompt=next_seg_prompt,
+        existing_global=existing_global,
+        media_info=media_info,
+    )
+    temperature = 0.55 if split_mode == "brief_expand" else 0.30
+
+    last_err = ""
+    used_model = model or shared._fallback_cache.get(provider) or str(cfg.get("model") or "")
+    for attempt in range(2):
+        cur_user = user_msg if attempt == 0 else (
+            user_msg
+            + f"\n\n⚠ 上一次返回格式校验失败（{last_err}）。请严格输出合法 JSON 对象，且 segments 数组必须正好包含 {n} 项！"
+        )
+        try:
+            use_m = model or shared._fallback_cache.get(provider, "")
+            try:
+                raw, used_model, _usage = shared.call_ai(
+                    provider, use_m, key, sys_msg, cur_user,
+                    temperature, proxy=proxy, image_b64=image_b64, thinking=False, timeout_s=90 + 30 * len(image_b64_list),
+                )
+            except RuntimeError as exc:
+                msg = str(exc)
+                model_problem = msg.startswith("HTTP 404") or (msg.startswith("HTTP 400") and "model" in msg.lower())
+                if model or not model_problem:
+                    raise
+                models = shared.fetch_models(provider, key, proxy)
+                new_m = shared.pick_fallback(provider, models)
+                if not new_m:
+                    raise
+                shared._fallback_cache[provider] = new_m
+                raw, used_model, _usage = shared.call_ai(
+                    provider, new_m, key, sys_msg, cur_user,
+                    temperature, proxy=proxy, image_b64=image_b64, thinking=False, timeout_s=90 + 30 * len(image_b64_list),
+                )
+
+            obj = _extract_split_json(raw)
+            raw_list = obj.get("segments")
+            if not isinstance(raw_list, list) or len(raw_list) != n:
+                got_len = len(raw_list) if isinstance(raw_list, list) else type(raw_list).__name__
+                last_err = f"返回段数不对（需要 {n} 段，实际收到 {got_len}）"
+                continue
+
+            note = str(obj.get("note") or "").strip()
+            if split_mode == "h3_struct" and parsed_h3 is not None:
+                out_segs = []
+                for idx_s, item in enumerate(raw_list):
+                    seg_d = item if isinstance(item, dict) else {"description": str(item or "")}
+                    if not str(seg_d.get("description") or "").strip():
+                        raise ValueError(f"第 {idx_s + 1} 段的 description 为空")
+                    out_segs.append(_reassemble_h3_segment(parsed_h3, seg_d, segs[idx_s]))
+                return {
+                    "ok": True,
+                    "mode": split_mode,
+                    "used_provider": provider,
+                    "used_model": used_model,
+                    "used_vision": used_vision,
+                    "used_vision_count": len(vision_labels),
+                    "vision_labels": vision_labels,
+                    "global_prompt": "",
+                    "segments": out_segs,
+                    "note": note or f"已锁定不变量并按 {n} 段重叠时间窗重算时间戳完成拆分。",
+                }
+
+            out_segs = [str(x or "").strip() for x in raw_list]
+            if any(not s_txt for s_txt in out_segs):
+                last_err = "存在空白分段提示词"
+                continue
+            gp = str(obj.get("global_prompt") or "").strip()
+            return {
+                "ok": True,
+                "mode": split_mode,
+                "used_provider": provider,
+                "used_model": used_model,
+                "used_vision": used_vision,
+                "used_vision_count": len(vision_labels),
+                "vision_labels": vision_labels,
+                "global_prompt": gp,
+                "segments": out_segs,
+                "note": note,
+            }
+        except Exception as exc:
+            last_err = str(exc)
+            if any(f"HTTP {c}" in last_err for c in (401, 402, 403)):
+                break
+
+    adv = shared.advice(last_err)
+    return {
+        "ok": False,
+        "error": f"{provider} 拆段失败：{last_err}" + (f"\n建议：{adv}" if adv else ""),
+    }
+
 def _register_routes():
     try:
         from aiohttp import web
@@ -1940,6 +2435,65 @@ def _register_routes():
         except Exception:
             pass
         return web.json_response({"ok": True})
+
+    @routes.get("/h3/media")
+    async def h3_media(request):
+        try:
+            kind = str(request.rel_url.query.get("kind", "img")).lower()
+            res = await asyncio.get_running_loop().run_in_executor(None, _list_media, kind)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/media 失败")
+            res = {"ok": False, "error": f"读取素材列表失败：{exc}", "items": []}
+        return web.json_response(res)
+
+    @routes.post("/h3/upload")
+    async def h3_upload(request):
+        try:
+            post = await request.post()
+            field = post.get("file") or post.get("image")
+            if field is None or not hasattr(field, "file"):
+                return web.json_response({"ok": False, "error": "缺少上传文件字段"}, status=400)
+            data = field.file.read()
+            if not data:
+                return web.json_response({"ok": False, "error": "上传文件为空"}, status=400)
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, _save_dedup_upload, getattr(field, "filename", "upload.bin"), data
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/upload 失败")
+            return web.json_response({"ok": False, "error": f"上传失败：{exc}"}, status=500)
+
+    @routes.get("/h3/ai_providers")
+    async def h3_ai_providers(request):
+        try:
+            res = await asyncio.get_running_loop().run_in_executor(None, _list_ai_providers)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/ai_providers 失败")
+            res = {"ok": False, "error": f"读取 AI 服务商失败：{exc}", "providers": []}
+        return web.json_response(res)
+
+    @routes.post("/h3/ai_models")
+    async def h3_ai_models(request):
+        try:
+            body = await request.json()
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, _fetch_ai_models, str(body.get("provider") or ""), str(body.get("proxy") or "")
+            )
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/ai_models 失败")
+            res = {"ok": False, "error": f"获取模型列表失败：{exc}"}
+        return web.json_response(res)
+
+    @routes.post("/h3/split_prompt")
+    async def h3_split_prompt(request):
+        try:
+            body = await request.json()
+            res = await asyncio.get_running_loop().run_in_executor(None, _split_prompt_with_ai, body)
+        except Exception as exc:
+            log.exception("[H3 多段输入] /h3/split_prompt 失败")
+            res = {"ok": False, "error": f"AI 拆段异常：{exc}"}
+        return web.json_response(res)
 
     inst._h3_routes = True
     return True
@@ -2011,7 +2565,7 @@ def _fit_cover(img, w, h):
         return img
     k = max(w / iw, h / ih)
     nw, nh = max(w, int(round(iw * k))), max(h, int(round(ih * k)))
-    x = F.interpolate(img.permute(0, 3, 1, 2), size=(nh, nw), mode="bilinear", align_corners=False)
+    x = F.interpolate(img.permute(0, 3, 1, 2), size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
     y0, x0 = (nh - h) // 2, (nw - w) // 2
     return x[:, :, y0:y0 + h, x0:x0 + w].permute(0, 2, 3, 1).contiguous()
 
@@ -2031,8 +2585,7 @@ class H3BatchAddGuide:
                 "引导": ("H3_GUIDES", {"tooltip": "接「H3 多段输入」最后一个输出口「引导」。没接或这一段没有引导点就原样放行。"}),
                 "宽度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "tooltip": "0 = 自动按 latent 的尺寸（高宽×16）。填了宽高，就按填的尺寸。引导图和参考视频都保持比例铺满后居中裁切到这个尺寸。"}),
                 "高度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "tooltip": "同上。"}),
-                "参考视频": ("IMAGE", {"tooltip": "接「H3 多段输入」输出的「缩放视频」（开了遮罩时接遮罩那路缩放节点输出的图像）。会作为整段视频引导加进条件：第 1 段、硬切的段从第 0 帧起；复制/图片引导的段，自动去掉开头和上一段重合的那几帧，从重合帧之后开始（这几帧是上一段结尾，不需要引导）。不接就不加。"}),
-                "遮罩": ("MASK", {"tooltip": "（可选，开遮罩换人时用）接和参考视频同一个缩放节点输出的逐帧像素遮罩，人物是白的。接了就先把参考视频里白色区域涂成灰色，再作为整段引导，避免模型照着参考视频把原来的人画回去。只作用于参考视频，不影响引导图。不接 = 和以前一样。"}),
+                "参考视频": ("IMAGE", {"tooltip": "接「H3 多段输入」输出的「原视频 / 缩放视频」。会作为整段视频引导加进条件：第 1 段、硬切的段从第 0 帧起；复制/引导/图片引导的段自动按 17 帧时间网格对齐起点（结尾 0 帧丢失）。不接就不加。"}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -2065,68 +2618,68 @@ class H3BatchAddGuide:
             return None
 
     @staticmethod
-    def _gray_out(frames, mask, head, n, n_all, tk):
-        """用遮罩把参考视频里人物（白色）区域涂成灰色。frames 已裁成 [n,H,W,C]；mask 是整段 [M,h,w] 或单帧。"""
-        import torch
+    def _effective_head_join(ctx, prompt):
+        """识别本段实际的有效重叠帧数 head 与衔接方式 join（兼容自动任务与手动单段读前缀运行）。"""
+        if ctx:
+            if ctx.get("hard_start"):
+                return 0, "硬切"
+            return int(h3t_overlap(prompt, 22, ctx.get("ms_id"))), str(ctx.get("join") or "复制")
+        if isinstance(prompt, dict):
+            for _k, v in h3t_prefix_nodes(prompt):
+                inp = (v.get("inputs") or {}) if isinstance(v, dict) else {}
+                rm = str(inp.get("读取方式") or "")
+                try:
+                    n_read = int(inp.get("读取编号") or 0)
+                except (TypeError, ValueError):
+                    n_read = 0
+                j = str(inp.get("衔接方式") or "")
+                if rm.startswith("手动") and n_read >= 1 and j in ("复制", "引导"):
+                    try:
+                        ov = int(inp.get("重叠帧数") or 22)
+                    except (TypeError, ValueError):
+                        ov = 22
+                    return ov, j
+        return 0, "硬切"
 
-        m = mask
-        if m.ndim == 2:
-            m = m.unsqueeze(0)
-        if m.ndim == 4:  # [B,H,W,1] 之类
-            m = m[..., 0] if m.shape[-1] == 1 else m[:, 0]
-        mc = int(m.shape[0])
-        if mc == 1:
-            m = m.expand(n, -1, -1)
-        elif mc == n_all:
-            m = m[head:head + n]
-        elif mc == n:
-            pass
-        else:
-            raise ValueError(f"[H3 批量添加引导] 遮罩有 {mc} 帧，参考视频有 {n_all} 帧，对不上。"
-                             "请把遮罩和参考视频接到同一个缩放节点的两个输出上。")
-        fh, fw = int(frames.shape[1]), int(frames.shape[2])
-        if tuple(m.shape[1:3]) != (fh, fw):
-            m = _fit_cover(m.unsqueeze(-1).to(frames.dtype), fw, fh)[..., 0]
-            h3t_log(tk, f"    遮罩尺寸和参考视频不同，已按同样方式铺满裁切到 {fw}×{fh}")
-        m = (m.to(device=frames.device, dtype=frames.dtype) > 0.5).to(frames.dtype).unsqueeze(-1)
-        cover = float(m.mean()) * 100.0
-        frames = frames * (1.0 - m) + 0.5 * m
-        h3t_log(tk, f"    已用遮罩把参考视频里人物区域涂成灰色（平均覆盖画面 {cover:.1f}%）")
-        if cover < 0.5:
-            h3t_log(tk, "    ⚠ 遮罩几乎是空的，参考视频里原来的人基本没被抹掉，开遮罩时人物可能换不掉。", logging.WARNING)
-        return torch.clamp(frames, 0.0, 1.0)
-
-    async def _add_clip(self, cls, positive, latent, vae, video, w, h, ctx, prompt, tk, mask=None):
-        """参考视频作为整段视频引导：开头和上一段重合的 head 帧不引导（那是上一段结尾，已锁定），从第 head 帧起放。"""
+    async def _add_clip(self, cls, positive, latent, vae, video, w, h, ctx, prompt, tk):
+        """参考视频作为整段视频引导：有重合帧 head 时，复制/引导向下对齐到 17 帧整块边界 anchor=(head//17)*17；
+        图片引导向上对齐到 ((head+16)//17)*17（完全避开 0..head-1 的上段成品帧引导），
+        保证 3D-VAE 分块与 RoPE (1,4,4,4,4) 时间戳和目标视频 100% 同相重合，且结尾 0 帧丢失。"""
         n_all = int(video.shape[0])
-        head = int(h3t_overlap(prompt, 22, ctx.get("ms_id"))) if (ctx and not ctx["hard_start"]) else 0
+        head, join = self._effective_head_join(ctx, prompt)
+        if head <= 0:
+            anchor = 0
+        elif join == "图片引导":
+            anchor = ((head + 16) // 17) * 17
+        else:
+            anchor = (head // 17) * 17
         total = self._latent_frames(latent)
-        h3t_log(tk, f"  参考视频：共 {n_all} 帧 {tuple(video.shape[1:3])}；本段{'有' if head else '没有'}重合帧 head={head}（{'复制/引导/图片引导的段，开头这些帧是上一段结尾' if head else '第 1 段、硬切或手动运行，不去帧'}）；本段采样共 {total} 帧")
-        frames = video[head:]
+        h3t_log(tk, f"  参考视频：共 {n_all} 帧 {tuple(video.shape[1:3])}；本段{'有' if head else '没有'}重合帧 head={head}（{join}"
+                    f"{f'，17帧相位对齐起点 anchor={anchor}' if head else '，第 1 段、硬切或手动首段运行，不去帧'}）；本段采样共 {total} 帧")
+        frames = video[anchor:]
         if total is not None:
-            frames = frames[:max(0, total - head)]
+            frames = frames[:max(0, total - anchor)]
         n = int(frames.shape[0])
         if n >= 5:
             n = 17 * ((n - 5) // 17) + 5  # 官方节点要求 17k+5 帧
             frames = frames[:n]
         if n < 5:
-            h3t_log(tk, f"  参考视频去掉开头 {head} 帧后只剩 {n} 帧（不足 5 帧），不加整段视频引导。", logging.WARNING)
+            h3t_log(tk, f"  参考视频从第 {anchor} 帧起只剩 {n} 帧（不足 5 帧），不加整段视频引导。", logging.WARNING)
             return positive
         if w > 0 and h > 0:
             frames = _fit_cover(frames, int(w), int(h))
-        if mask is not None:
-            frames = self._gray_out(frames, mask, head, n, n_all, tk)
-        h3t_log(tk, f"  整段视频引导：取参考视频第 {head} 到 {head + n - 1} 帧（共 {n} 帧），放在本段第 {head} 帧；去掉的开头 {head} 帧和结尾 {n_all - head - n} 帧不引导")
-        kw = _guide_kwargs(cls, positive, latent, vae, frames, head)
+        h3t_log(tk, f"  整段视频引导：取参考视频第 {anchor} 到 {anchor + n - 1} 帧（共 {n} 帧），放在本段第 {anchor} 帧；"
+                    f"去掉的开头 {anchor} 帧和结尾 {n_all - anchor - n} 帧不引导")
+        kw = _guide_kwargs(cls, positive, latent, vae, frames, anchor)
         try:
             positive = await _call_node(cls, kw)
         except Exception as exc:
-            raise ValueError(f"[H3 批量添加引导] 添加整段视频引导（第 {head} 帧起，{n} 帧）失败：{exc}") from exc
+            raise ValueError(f"[H3 批量添加引导] 添加整段视频引导（第 {anchor} 帧起，{n} 帧）失败：{exc}") from exc
         h3t_log(tk, f"    添加成功，现在条件锚点位置：{h3t_anchors(positive)}")
         return positive
 
     @h3t_logged("H3 批量添加引导")
-    async def run(self, positive, latent, vae, 引导=None, 宽度=0, 高度=0, 参考视频=None, 遮罩=None, prompt=None, unique_id=None):
+    async def run(self, positive, latent, vae, 引导=None, 宽度=0, 高度=0, 参考视频=None, prompt=None, unique_id=None, **_ignored):
         items = (引导 or {}).get("items") if isinstance(引导, dict) else None
         if 引导 is not None and not isinstance(引导, dict):
             raise ValueError("[H3 批量添加引导]「引导」口接错了：请接「H3 多段输入」最后一个输出口「引导」。")
@@ -2136,30 +2689,63 @@ class H3BatchAddGuide:
         cls = _official_add_guide()
         _ctx = h3t_context(prompt, unique_id)
         _tk = (_ctx or {}).get("task", "")
-        if not (宽度 > 0 and 高度 > 0):
-            sz = self._latent_size(latent)
-            if sz:
-                宽度, 高度 = sz
-                h3t_log(_tk, f"  宽高填 0：自动按 latent 尺寸 {宽度}×{高度} 裁切引导图和参考视频")
-            else:
-                宽度 = 高度 = 0
-        if 遮罩 is not None and 参考视频 is None:
-            h3t_log(_tk, "  接了「遮罩」但没接「参考视频」：遮罩只作用于参考视频，这次不起作用。", logging.WARNING)
+        sz = self._latent_size(latent)
+        if sz and sz[0] > 0 and sz[1] > 0:
+            if (宽度 > 0 or 高度 > 0) and (int(宽度), int(高度)) != sz:
+                h3t_log(_tk, f"  外部传入宽高 {int(宽度)}×{int(高度)} 与潜空间实际尺寸 {sz[0]}×{sz[1]} 不一致，已自动对齐 latent 实际尺寸")
+            elif not (宽度 > 0 and 高度 > 0):
+                h3t_log(_tk, f"  宽高填 0：自动按 latent 尺寸 {sz[0]}×{sz[1]} 裁切引导图和参考视频")
+            宽度, 高度 = sz
+        elif not (宽度 > 0 and 高度 > 0):
+            宽度 = 高度 = 0
         if 参考视频 is not None:
-            positive = await self._add_clip(cls, positive, latent, vae, 参考视频, 宽度, 高度, _ctx, prompt, _tk, mask=遮罩)
+            positive = await self._add_clip(cls, positive, latent, vae, 参考视频, 宽度, 高度, _ctx, prompt, _tk)
+        total = self._latent_frames(latent)
+        head, join = self._effective_head_join(_ctx, prompt)
         h3t_log(_tk, f"  引导共 {len(items)} 个；最大尺寸设置 宽={宽度} 高={高度}（0 表示不缩放）；进来的条件锚点位置：{h3t_anchors(positive)}；潜空间：{h3t_brief(latent)}")
+        seen_frames = set()
         for it in items:
             img = it["image"]
-            h3t_log(_tk, f"  处理引导：第 {it['frame']} 帧，文件={it.get('file', '')}，原图 {h3t_brief(img)}")
+            k_frames = int(img.shape[0])
+            frame = max(0, int(it["frame"]))
+            if k_frames == 1:
+                if head > 0 and join in ("复制", "引导", "图片引导"):
+                    min_safe = head + 12
+                    if (total is None or total > min_safe) and frame < min_safe:
+                        h3t_log(_tk, f"  🛡 防呆调整：单帧引导图 {it.get('file', '')} 原在本段第 {frame} 帧（紧贴前 {head} 帧衔接区），已自动后移到第 {min_safe} 帧", logging.WARNING)
+                        frame = min_safe
+                if total is not None and frame >= total:
+                    old_f = frame
+                    frame = max(0, total - 1)
+                    h3t_log(_tk, f"  ⚠ 引导帧越界修正：第 {old_f} 帧超出本段总帧数 {total}，已钳制到末帧 {frame}", logging.WARNING)
+                while frame in seen_frames and (total is None or frame + 1 < total):
+                    frame += 1
+                seen_frames.add(frame)
+            elif k_frames >= 5:
+                if total is not None:
+                    if frame >= total:
+                        h3t_log(_tk, f"  ⚠ 跳过越界多帧引导（frame={frame} >= 总帧数 {total}，{it.get('file', '')}）", logging.WARNING)
+                        continue
+                    if frame + k_frames > total:
+                        rem = total - frame
+                        if rem < 5:
+                            h3t_log(_tk, f"  ⚠ 跳过尾部不足 5 帧的多帧引导（frame={frame}，剩余 {rem} 帧）", logging.WARNING)
+                            continue
+                        rem = 17 * ((rem - 5) // 17) + 5
+                        h3t_log(_tk, f"  ⚠ 多帧引导从第 {frame} 帧起超出本段长度 {total}，已裁为 {rem} 帧", logging.WARNING)
+                        img = img[:rem]
+                if frame % 17 != 0:
+                    h3t_log(_tk, f"  ⚠ 多帧视频引导起点 frame={frame} 不是 17 的倍数，RoPE 时间相位可能偏移", logging.WARNING)
+            h3t_log(_tk, f"  处理引导：第 {frame} 帧（{img.shape[0]} 帧），文件={it.get('file', '')}，原图 {h3t_brief(img)}")
             if 宽度 > 0 and 高度 > 0:
                 img = _fit_cover(img, int(宽度), int(高度))
                 h3t_log(_tk, f"    已按填满方式裁成 {int(宽度)}×{int(高度)}：{h3t_brief(img)}")
-            kw = _guide_kwargs(cls, positive, latent, vae, img, it["frame"])
+            kw = _guide_kwargs(cls, positive, latent, vae, img, frame)
             try:
                 positive = await _call_node(cls, kw)
             except Exception as exc:
-                raise ValueError(f"[H3 批量添加引导] 添加第 {it['frame']} 帧的引导（{it.get('file', '')}）失败：{exc}") from exc
-            log.info("[H3 批量添加引导] 已在本段第 %s 帧添加引导图 %s", it["frame"], it.get("file", ""))
+                raise ValueError(f"[H3 批量添加引导] 添加第 {frame} 帧的引导（{it.get('file', '')}）失败：{exc}") from exc
+            log.info("[H3 批量添加引导] 已在本段第 %s 帧添加引导图 %s", frame, it.get("file", ""))
             h3t_log(_tk, f"    添加成功，现在条件锚点位置：{h3t_anchors(positive)}")
         return (positive,)
 
