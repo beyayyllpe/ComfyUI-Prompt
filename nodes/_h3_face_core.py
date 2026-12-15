@@ -1189,7 +1189,7 @@ def pack_tracks_into_atlas_slots(tracks: List[Dict[str, Any]], max_slots: int = 
     for tr in ordered:
         placed = False
         for sl in slots:
-            # 要求与槽位内已有轨迹至少间隔 5 帧（避开 H3 3D-VAE 同一个 4 帧时间块，防跨镜串影）
+            # 优先复用与槽内已有轨迹间隔至少 5 帧的槽位（避开 H3 3D-VAE 同一个 4 帧时间块，防跨镜串影）
             if all(tr["end_f"] + 5 < other["start_f"] or tr["start_f"] > other["end_f"] + 5 for other in sl):
                 sl.append(tr)
                 placed = True
@@ -1198,8 +1198,23 @@ def pack_tracks_into_atlas_slots(tracks: List[Dict[str, Any]], max_slots: int = 
             if len(slots) < max_slots:
                 slots.append([tr])
             else:
-                # 超过上限时保留更显著的轨迹，丢弃极小路人
-                _LOG.warning("[H3 人脸追踪提取] 画面同时出现人脸超过上限 %d，已跳过较小路人轨迹", max_slots)
+                # 槽位数已达上限时，允许复用完全无帧重叠的槽位（如快速拉远/切镜导致的相邻分段轨迹），选最小间隔最大的槽位
+                best_sl = None
+                best_gap = -1
+                for sl in slots:
+                    if sl and all(tr["end_f"] < other["start_f"] or tr["start_f"] > other["end_f"] for other in sl):
+                        gap = min(
+                            (other["start_f"] - tr["end_f"] if tr["end_f"] < other["start_f"] else tr["start_f"] - other["end_f"])
+                            for other in sl
+                        )
+                        if gap > best_gap:
+                            best_gap = gap
+                            best_sl = sl
+                if best_sl is not None:
+                    best_sl.append(tr)
+                else:
+                    # 仅当所有槽位均与当前轨迹存在同帧重叠时，才判定为同屏多余路人跳过
+                    _LOG.warning("[H3 人脸追踪提取] 画面同时出现人脸超过上限 %d，已跳过较小路人轨迹", max_slots)
 
     n_slots = len(slots)
     if n_slots <= 1:
