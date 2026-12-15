@@ -958,7 +958,7 @@ def seamless_face_pasteback(
                             rep_c_ds = cv2.warpAffine(
                                 rep_g_ds[idx_l], M1_ds, (ds_sz, ds_sz), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
                             )
-                            dx2, dy2, ang2, _cc, _w = fc.refine_align_inner_ecc(
+                            dx2, dy2, ang2, cc_t1, _w = fc.refine_align_inner_ecc(
                                 orig_g_ds[idx_l],
                                 rep_c_ds,
                                 fm[t].get("kps_crop"),
@@ -966,6 +966,21 @@ def seamless_face_pasteback(
                                 cell_size=cell_a,
                                 ds_size=ds_sz,
                             )
+                            if (
+                                (math.hypot(dx1, dy1) > 6.0 or abs(sc1 - 1.0) > 0.05 or abs(math.degrees(ang1)) > 4.0)
+                                and cc_t1 < 0.92
+                            ):
+                                dx0, dy0, ang0, cc_raw, _w0 = fc.refine_align_inner_ecc(
+                                    orig_g_ds[idx_l],
+                                    rep_g_ds[idx_l],
+                                    fm[t].get("kps_crop"),
+                                    expand_factor=expand_factor,
+                                    cell_size=cell_a,
+                                    ds_size=ds_sz,
+                                )
+                                if cc_raw >= 0.94 and cc_raw > cc_t1 + 0.04:
+                                    dx1, dy1, sc1, ang1 = 0.0, 0.0, 1.0, 0.0
+                                    dx2, dy2, ang2 = dx0, dy0, ang0
                             if abs(dx2) > 1e-4 or abs(dy2) > 1e-4 or abs(ang2) > 1e-5:
                                 M1 = fc.compose_align_matrix(dx1, dy1, sc1, ang1, cell_a, cell_a)
                                 M2 = fc.compose_align_matrix(dx2, dy2, 1.0, ang2, cell_a, cell_a)

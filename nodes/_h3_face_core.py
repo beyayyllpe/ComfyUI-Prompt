@@ -1485,8 +1485,9 @@ def align_repaired_crop_by_kps(
                     dst_eye = float(np.linalg.norm(kps_dst[1] - kps_dst[0]))
                     eye_ratio = o_eye / max(dst_eye, 4.0)
                     if (
-                        float(np.hypot(o_c[0] - tgt_c[0], o_c[1] - tgt_c[1])) < 0.10 * float(min(h, w))
-                        and 0.80 <= eye_ratio <= 1.25
+                        float(best_o.get("score", 0.0)) >= 0.40
+                        and float(np.hypot(o_c[0] - tgt_c[0], o_c[1] - tgt_c[1])) < 0.24 * float(min(h, w))
+                        and 0.55 <= eye_ratio <= 1.65
                     ):
                         kps_dst = o_kps
                         tgt_c = o_c
