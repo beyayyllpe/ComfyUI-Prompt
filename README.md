@@ -1,107 +1,114 @@
 # ComfyUI-Prompt
 
-一套自用的 ComfyUI 节点工具箱，主要解决四件事：**提示词翻译扩写、MiniMax H3 多段长视频时间轴编排与潜空间续接、无 SAM3 人脸追踪修复贴回、第三方节点中文汉化**。
-
-> 注意：`视频提示词（AI当导演）` 使用了 ComfyUI V3 schema（`io.Autogrow` 动态输入口），需要与官方 MiniMax H3 节点同代的较新版本 ComfyUI。
+面向 ComfyUI 与 MiniMax H3 的自研节点套件（共 **15 个节点**），涵盖四大模块：**AI 提示词工程、H3 多段长视频时间轴与潜空间续接、无 SAM3 人脸追踪修复贴回、本地节点 AI 汉化与视频对比审片**。
 
 ---
 
-## 包含的节点
+## 依赖边界（是否依赖第三方节点）
 
-菜单统一收在 `自定义/` 下，共 12 个节点：
+本插件 **不依赖任何第三方自定义节点包**（如 SAM3、Impact Pack 等），各模块均自包含或仅对接 ComfyUI 官方内置节点：
 
-### 1. 高级提示词
-* **✨ 提示词翻译（扩写/翻译）** / **✨ 提示词翻译（含CLIP编码）**
-  * 按底模格式输出：中文自然语言（Qwen / Z-Image / Wan）、英文自然语言（FLUX / Krea2）、英文标签（SDXL / Pony）、改图指令（Qwen-Image-Edit / Kontext）、英文负面词。
-  * 支持最多 10 张参考图（`图1`..`图10`）读图反推或多图融合改图。
-* **🎬 视频提示词（AI当导演）**
-  * 用大白话写想法，自动按目标模型官方结构（如 H3 三段式 / 全参考六段式 / `motion_transfer` 动作迁移 / WAN2.2）生成提示词，同时输出中文逐句对照说明与镜头清单。
-  * 接在 `H3 多段输入` 下游时，自动锁定本段帧数时长、同步上游参考图/音视频标签，并跨分段锁定主角外观词表防变脸变装；`固定` 模式下相同输入走本地缓存 0 秒直出不重复扣费。
-* **📝 多行提示词（逐条出图）**
-  * 一行一条提示词批量出图，内置中文视角简写（如 `正面 平视 中景`）转英文，适合 Qwen-Image-Edit 多角度 LoRA 打标与生成角色多视图卡。
+| 模块 | 内部机制与外部依赖 |
+| :--- | :--- |
+| **H3 潜空间读取与保存** | `H3 潜空间前缀复制` + `H3 潜空间保存` 仅操作标准 `LATENT` / `CONDITIONING`（`NestedTensor` 音视频联合潜空间）。将 **保存节点置于一采之后、二采放大之前**，即可与**任意二采/放大/精修节点**完全解耦（二采仅改变放大后潜空间分辨率，不影响一采原始潜空间续接）。 |
+| **人脸优化与无痕贴回** | `H3 人脸追踪提取` + `H3 主体还原` **零外部节点依赖**（不依赖 SAM3 或外部 Mask 节点）。底层直接调用 `onnxruntime` 运行 SCRFD + ArcFace + BiSeNet，并内置双层对齐与拉普拉斯融合；中间的修复采样/超分分支可自由串联任意模型（H3 低重绘、SeedVR2、CodeFormer 等）。 |
+| **多段编排与视频输出** | 仅 `H3 批量添加引导` 在运行时按类名调用 ComfyUI 官方内置 `MiniMaxH3AddGuide`；其余编排、引导裁切、音视频分轨与编码合成均由本仓库独立实现。 |
+| **Python 与系统组件** | 复用 ComfyUI 自带 `torch` / `numpy` / `Pillow` / `opencv-python` / `safetensors`。可选：`onnxruntime-gpu`（或 `onnxruntime`）用于人脸链路，`av`（未装自动回退 OpenCV）与 `ffmpeg`（或 `imageio_ffmpeg`）用于视频编解码。 |
 
-### 2. H3 多段视频与时间轴
-* **H3 多段输入**
-  * 在一个时间轴面板里管理多段视频（上限 20 段），支持 **参考生视频 / 首尾帧视频 / 视频编辑（换人或动作迁移）** 三种模式。
-  * 支持多轨参考图/视频/音频跨段拉长、帧级引导点（自动避开第 2 段起前 12 帧接缝禁区）、`@` 呼出素材缩略图插标签，以及 **✨ AI 一键拆段**（整片重拆 / 末尾追加下一幕 / 局部范围重写）。
-  * `输出第几段 = 0` 时，点一次运行自动从第 1 段排队跑到最后一段；中途断掉可勾选 `到最后一段` 断点续跑。
-* **H3 批量添加引导**
-  * 接 `H3 多段输入` 末尾的 `引导` 口，把落在本段的所有帧级引导图（以及视频编辑的整段参考视频引导）按 H3 时间网格一次性写入 `CONDITIONING`。
-* **H3 潜空间前缀复制** / **H3 潜空间保存** / **H3 音视频潜空间分离**
-  * 在 H3 原生音视频联合潜空间（`NestedTensor`）上做多段衔接。支持 `复制`（锁死前缀）、`引导`（采样逐步收紧遮罩）、`图片引导`、`硬切`，以及 `关键帧 / 复制` 两种音频无缝续接，自动按 `17k+5` 像素帧（`5k+2` 潜空间步）校验对齐。
-* **H3 视频合并**
-  * 自动裁掉段间重叠帧和尾段补齐帧，编码合并成片（H.264 / H.265 / VP9 / ProRes），可选保留原视频音轨、写入 ComfyUI 工作流元数据（拖回网页可还原工作流）、合并后自动清理中间潜空间文件。单段后处理工作流直连时自动按编号直出正式成片。
-* **H3 释放内存**
-  * 串联透传或独立运行的内存清理节点，支持按开关卸载模型、清显存缓存、`gc.collect` 与 Linux `malloc_trim`。
+---
 
-### 3. 无 SAM3 人脸修复链路
-* **H3 人脸追踪提取**
-  * 接在 VAE 解码后，用 SCRFD 检测远近景人脸（高清广角自动 2×2 分块扫小脸）+ 5 点相似变换摆正 + One-Euro 时域防抖。
-  * 单人模式可接参考图用 ArcFace 认人；多人模式自动把同时出现的人脸排进 `2×2` 或 `3×3` 宫格，1 次采样/超分同时修完。空镜头仅输出 1 帧极速占位，不浪费下游算力。
-* **H3 主体还原**（内部类名兼容 `MVEx_SubjectUncropEnhanced`）
-  * **人脸模式**（接入 `人脸数据包`）：拆解宫格 → 相位相关微位移锁正 → BiSeNet 19 类语义抠纯脸（防手部/话筒/头发遮挡）→ 皮肤低频光影对齐 + 远景锐度匹配 + 3 层拉普拉斯金字塔贴回，人脸以外像素零改动。
-  * **普通遮罩模式**（不接 `人脸数据包`）：按边界框与裁剪遮罩贴回局部重绘画面，自适应硬边 / 发丝软边 / 宽模糊遮罩。
+## 节点清单（15 个）
+
+> 菜单统一位于 `自定义/` 分类下，`__init__.py` 自动扫描 `nodes/*.py`（忽略 `_` 开头的公共模块）。
+
+### 1. AI 提示词与多行出图
+| 显示名 | 内部类名 | 核心功能与关键约定 |
+| :--- | :--- | :--- |
+| ✨ 提示词翻译（扩写/翻译） | `AIPromptTranslator` | 按目标模型规范（FLUX / Qwen / Z-Image / SDXL / Kontext 等）直出中英双语提示词与负面词；支持最多 10 张参考图反推/改图。 |
+| ✨ 提示词翻译（含CLIP编码） | `AIPromptTranslatorCLIP` | 同上，直接输出 `CONDITIONING` 正负条件。 |
+| 🎬 视频提示词（AI当导演） | `VideoPromptWriter` | 基于 ComfyUI V3 schema（`io.Autogrow`）。支持 `motion_transfer` 六宫格源视频抽帧迁移、多段滚动记忆（`output/h3_prompt_memory/`）、防死黑词清洗与 `固定` 模式磁盘指纹缓存。 |
+| 📝 多行提示词（逐条出图） | `PromptLineList` | 按行批量输出提示词列表，内置中文视角简写转英文（多视图/LoRA 测试）。 |
+
+### 2. H3 多段编排与潜空间续接
+| 显示名 | 内部类名 | 核心功能与关键约定 |
+| :--- | :--- | :--- |
+| H3 多段输入 | `H3MultiSegmentInput` | 集成时间轴面板（上限 20 段），支持 **参考生视频 / 首尾帧视频 / 视频编辑**；按模式动态输出规范端口类型、`@` 呼出素材库、AI 一键拆段、`输出第几段=0` 自动全段入队及第 2 段起前 12 帧禁区防呆。 |
+| H3 批量添加引导 | `H3BatchAddGuide` | 按 `17k+5` 像素帧网格（`copy/guide` 向下对齐、`image_guide` 向上对齐 `17m`）批量写入本段帧级引导图与参考视频引导，按目标 `latent` 实际尺寸裁切。 |
+| H3 潜空间前缀复制 | `MiniMaxH3LatentPrefixCopy` | 读取上一段潜空间做 `复制 / 引导 / 图片引导 / 硬切` 及音视频 `noise_mask` 前缀锁定，仅清理完全落在锁区内的冲突锚点，保留跨段整段视频引导。 |
+| H3 潜空间保存 | `MiniMaxH3LatentSave` | 将当前段潜空间与对齐校验状态写入 `output/h3_latent_chain/` 并登记 `output/h3_tasks/<task>.json`。 |
+| H3 音视频潜空间分离 | `H3SeparateAVLatent` | 将 H3 `NestedTensor` 联合潜空间拆分为独立视频潜空间 `[B,24,T,H,W]` 与音频潜空间 `[B,32,2,L]`（保留各自 `noise_mask`）。 |
+| H3 视频合并 | `H3VideoMerge` | 裁除段间重叠帧，默认开启 `接缝过渡` 做末端 22 帧 smoothstep 音画交叉淡化与自动光影/色温对齐；合成 `output/video/` 成片并内嵌 `prompt`/`workflow` 元数据。 |
+| H3 释放内存 | `H3FreeMemory` | 节点串联透传，按开关卸载模型、清理显存缓存、`gc.collect` 与 Linux `malloc_trim`。 |
+
+### 3. 无 SAM3 人脸精修与审片工具
+| 显示名 | 内部类名 | 核心功能与关键约定 |
+| :--- | :--- | :--- |
+| H3 人脸追踪提取 | `H3FaceExtract` | SCRFD 扫脸（高清自动 2×2 分块）+ ArcFace 认人 + 5 点相似摆正 + **3 帧滑窗中值去尖峰 + 零相位 One-Euro 防抖**。支持多人 `2×2`/`3×3` 宫格提取与 `BORDER_REPLICATE` 越界防镜像；`对齐H3帧网格` 默认 `False` 适配超分与通用修复。 |
+| H3 主体还原 | `MVEx_SubjectUncropEnhanced` | 接 `人脸数据包` 走无痕人脸贴回：**Tier-1** SCRFD 平滑粗对齐 + 相关性自校验兜底防大角度歪头拉偏；**Tier-2** 256px 内脸五官旋转椭圆欧氏 ECC（四重平滑门控）消除 24Hz 锯齿跳动；BiSeNet 19 类语义防遮挡 + 256 连续外廓 7 帧时序锁边消除热浪沸腾 + 64×64 时序光影与微颗粒匹配 + 3 层拉普拉斯融合。不接 `人脸数据包` 走通用 4K 双遍遮罩还原。 |
+| H3 视频对比 | `H3VideoCompare` | 支持最多 3 路视频 + 参考图/遮罩/音频同屏审片，提供左右/上下卷帘、并排/三屏、`C` 闪切、热力图增益、`Z` 放大镜、A-B 循环与高分辨率对比 MP4 导出。 |
 
 ### 4. 界面汉化
-* **🌐 节点汉化（AI）**
-  * 扫描本地已安装的第三方节点，调用已配好的大模型批量意译标题、说明、端口名、悬停提示、下拉选项和右键菜单，保存在 `translations/zh-CN/`。
-  * 右键任意漏译节点选 `设为汉化目标`，可在汉化节点上单独手改或 AI 补译，保存后直接热刷新当前画布（手改词条存入 `手动翻译.json`，重翻不覆盖）。
+| 显示名 | 内部类名 | 核心功能与关键约定 |
+| :--- | :--- | :--- |
+| 🌐 节点汉化（AI） | `NodeLocalizerAI` | 扫描本地节点并调用大模型意译节点名/端口/提示/选项/右键菜单，结果存 `translations/zh-CN/`；支持画布右键指定节点手改与热刷新。 |
 
 ---
 
-## 安装
+## 核心连线铁律与避坑
+
+1. **H3 多段长视频续接**
+   * `H3 多段输入` → 提示词/长度/参考素材按模式接 `视频提示词（AI当导演）` 与官方 `MiniMaxH3ReferenceToVideo` → 末尾 `引导` 接 `H3 批量添加引导`。
+   * **二采位置铁律**：`H3 潜空间前缀复制` 放在一采采样前；`H3 潜空间保存` 必须放在**一采之后、二采放大之前**，保证上下段潜空间尺度一致且可任意更换二采节点。
+   * **防二采首帧重影铁律**：若一采通过 `H3 批量添加引导` 注入了低分辨率引导帧（如 `1376×768`），二采放大节点的 `positive` **必须直连加引导之前的 `MiniMaxH3ReferenceToVideo` 输出 0**，严禁接入加引导后的低分辨率条件，否则 `1.5×` 放大采样会导致第 1~3 帧产生重影。
+
+2. **无 SAM3 人脸精修与贴回**
+   * 原视频帧（VAE 解码输出）→ `H3 人脸追踪提取` → `人脸视频` 送去超分（如 SeedVR2，建议 `resolution >= 768`）或 H3 局部低重绘（若配 `MiniMaxH3SigmaShift(shift=12)`，实测 `denoise` 须控在 `0.05~0.07` 才不易改写五官结构；走 H3 采样可开 `对齐H3帧网格=True`）。
+   * 修复后视频 + 原始视频帧 + `人脸数据包` → `H3 主体还原` → `H3 视频合并`。
+
+---
+
+## 前端扩展与 HTTP API 说明
+
+### 前端模块（`web/`）
+| 文件 | 职责说明 |
+| :--- | :--- |
+| `web/h3_multiseg.js` | 时间轴编辑器、轨道拖拽、素材选择器、`afterConfigureGraph` 连线防断守卫、`输出第几段=0` 队列接管（`/h3/run_all`）与任务状态轮询。 |
+| `web/custom_nodes.js` | AI 模型列表拉取弹窗、`VideoPromptWriter` V3 动态 `Autogrow` 端口置顶与旧图残余槽位迁移清理。 |
+| `web/video_compare.js` | 单 `<canvas>` 多路合成播放器（卷帘、闪切、差分热力、局部放大镜、A-B 循环、全屏审片与原分辨率 PNG 截图）。 |
+| `web/autotranslate_logic.js` / `web/autotranslate_ui.js` | 运行期节点名称/端口/菜单词条补丁注入与右键手改汉化浮窗。 |
+
+### 后端 HTTP API 路由（基于 `PromptServer.instance.routes`）
+| 路由 | 方法 | 用途 | 所属文件 |
+| :--- | :---: | :--- | :--- |
+| `/custom_nodes/models` | `POST` | 按指定 Provider/Key 拉取可用模型清单 | `ai_translator.py` |
+| `/h3/run_all` | `POST` | 接管多段任务按 `1..N` 顺次入队并在某段失败时清理后续队列 | `h3_multisegment_input.py` |
+| `/h3/log` | `POST` | 接收前端队列/调度日志写入 `output/h3_logs/<task>.log` | `h3_multisegment_input.py` |
+| `/h3/media` | `GET` | 扫描 `input/` 与 `output/` 返回 `img / vid / aud` 媒体列表 | `h3_multisegment_input.py` |
+| `/h3/upload` | `POST` | 媒体上传与 `size + SHA-256` 去重入库 | `h3_multisegment_input.py` |
+| `/h3/ai_providers` | `GET` | 列出已配置好凭据的大模型服务商 | `h3_multisegment_input.py` |
+| `/h3/ai_models` | `POST` | 获取拆段用 AI 服务商模型列表 | `h3_multisegment_input.py` |
+| `/h3/split_prompt` | `POST` | 时间轴 AI 一键拆段（整片重拆 / 续写下一幕 / 局部范围重写） | `h3_multisegment_input.py` |
+| `/autotranslate/data` | `GET` | 读取 `translations/zh-CN/` 汉化词库与手动覆盖映射 | `node_localizer.py` |
+| `/autotranslate/collect` | `POST` | 上报前端捕获的未翻译节点原始词条至待译队列 | `node_localizer.py` |
+| `/autotranslate/target` | `GET` / `POST` | 查询或保存指定目标节点的汉化翻译并触发热更新 | `node_localizer.py` |
+
+---
+
+## 安装与配置
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone [https://github.com/beyayyllpe/ComfyUI-Prompt.git](https://github.com/beyayyllpe/ComfyUI-Prompt.git)
+git clone https://github.com/beyayyllpe/ComfyUI-Prompt.git
 ```
 
-大部分功能直接复用 ComfyUI 自带环境（`torch`、`numpy`、`Pillow`、`opencv-python`、`safetensors`）。按需可选依赖：
-* **人脸追踪与语义解析**：需要 ONNX Runtime（GPU 环境装 `pip install onnxruntime-gpu`，仅 CPU 装 `pip install onnxruntime`）。
-* **视频编辑高精度跳帧**：推荐安装 `av`（PyAV，未安装时自动回退 OpenCV）；音视频编解码需系统或 `imageio_ffmpeg` 提供 `ffmpeg`。
-
-装完重启 ComfyUI。
-
----
-
-## 配置说明
-
-### 1. API Key（所有 AI 节点共用）
-首次启动会在插件根目录自动生成 `ai_prompt_keys.json`（请勿提交到公开仓库）。填好对应服务商的 Key 保存即可，支持：
-* 内置：`DeepSeek`、`通义千问`（国内直连不走代理）、`Gemini`、`OpenAI`、`Claude`，以及机器翻译 `腾讯翻译`、`百度翻译`。
-* 自定义：在 `自定义服务商` 字段下按示例添加任意 OpenAI 兼容接口（可配置 `base`、`model`、`key`、`domestic`、`vision`）。
-* 也支持直接读环境变量（`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`、`GEMINI_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`）。
-
-自定义提示词规范与风格预设可编辑根目录自动生成的 `ai_prompt_templates.json`，改完无需重启。
-
-### 2. 人脸修复 ONNX 模型目录
-使用 `H3 人脸追踪提取` 和 `H3 主体还原（人脸模式）` 时，节点会自动复用 `ComfyUI/models/insightface/models/buffalo_l/` 下的已有模型，或自动下载到 `ComfyUI/models/h3_face/`（支持 `HF_ENDPOINT` 镜像；也可手动下载放进去）：
-
-| 用途 | 默认文件名 | 说明 |
-| :--- | :--- | :--- |
-| 人脸检测 + 5 点关键点 | `det_10g.onnx` | 必需（SCRFD，约 16.9 MB） |
-| 身份特征比对 | `w600k_r50.onnx` | 可选，仅在「单人模式 + 接参考人脸」时使用 |
-| 19 类人脸语义分割 | `bisenet_resnet_34.onnx` | 可选，防手/头发挡脸；未安装或设为不使用时自动走关键点几何遮罩 |
-
----
-
-## 两条常用连线速查
-
-* **H3 多段长视频自动生成**
-  1. `H3 多段输入` → `提示词` 接 `视频提示词（AI当导演）`（或直连编码），`长度` 接 H3 潜空间/条件节点，末尾 `引导` 口接 `H3 批量添加引导`。
-  2. 采样前串入 `H3 潜空间前缀复制`（选好 `重叠帧数=22` 与 `衔接方式=复制/引导`），采样器输出接 `H3 潜空间保存` → `H3 音视频潜空间分离` → VAE 解码 → `H3 视频合并`。
-  3. 把 `H3 多段输入` 的 `输出第几段` 设为 `0`，点一次运行即可自动跑完全部段并合成成片。
-
-* **无 SAM3 视频人脸精修 / 超分**
-  1. 原视频帧（VAE 解码输出） → `H3 人脸追踪提取`。
-  2. 把输出的 `人脸视频` 送去跑视频超分（如 SeedVR2）或 H3 低重绘（`denoise 0.30~0.45`，若走 H3 采样可打开 `对齐H3帧网格`）。
-  3. 修复后的人脸视频 + 原始视频帧 + `人脸数据包` → 一起接入 `H3 主体还原` → `H3 视频合并` 直出成品。
+* **API 凭据与系统模板**：首次加载会在根目录生成 `ai_prompt_keys.json`（已被 `.gitignore` 忽略，请勿提交公钥），支持 DeepSeek、通义千问、Gemini、OpenAI、Claude、腾讯/百度翻译及任意 OpenAI 兼容端点，亦自动读取环境变量 `DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`、`GEMINI_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`。提示词系统模板位于 `ai_prompt_templates.json`，按内部版本自动迁移更新。
+* **人脸 ONNX 权重路径**：自动检索 `ComfyUI/models/insightface/models/buffalo_l/`，缺失时从 HuggingFace（支持 `HF_ENDPOINT` 镜像变量）下载至 `ComfyUI/models/h3_face/`：
+  * `det_10g.onnx`（SCRFD 5 点检测，必需）
+  * `w600k_r50.onnx`（ArcFace 身份比对，仅单人模式接参考人脸时使用）
+  * `bisenet_resnet_34.onnx`（19 类语义分割防遮挡，缺失时自动降级关键点解剖遮罩）
 
 ---
 
 ## 许可证
 
-仓库中 `nodes/h3_video_chain_nodes_v1_7.py` 的音频锚定与渐进遮罩部分改编自 `ComfyUI-H3-Motion-Context`（GPL-3.0）与 `ComfyUI_MiniMaxH3_Director`（Apache-2.0），按 **GNU GPL v3.0** 发布。
-````[cite: 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58]
-
-需要顺手在每个核心部分底下留两三个截图占位槽（比如时间轴面板和人脸拼图对比的位置），还是就保持这样纯文字速查的极简风格？
+`nodes/h3_video_chain_nodes_v1_7.py` 中音频锚定与渐进遮罩逻辑改编自 `ComfyUI-H3-Motion-Context`（GPL-3.0）与 `ComfyUI_MiniMaxH3_Director`（Apache-2.0），整体仓库按 **GNU GPL v3.0** 协议开源（见 [LICENSE](LICENSE)）。
