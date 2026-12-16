@@ -503,7 +503,7 @@ const CSS = `
 .h3ms .card .srcb{position:absolute;right:4px;top:4px;background:rgba(16,22,28,.78);color:#8fd;font-size:10px;padding:0 5px;border-radius:6px}
 .h3ms-pk{position:fixed;inset:0;z-index:100001;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;font:13px/1.4 sans-serif;color:#e6e6e8;user-select:none}
 .h3ms-pk *{box-sizing:border-box}
-.h3ms-pk .dlg{position:relative;width:min(680px,92vw);max-height:min(78vh,660px);background:#232428;border:1px solid #3c3e45;border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.65);display:flex;flex-direction:column;overflow:hidden}
+.h3ms-pk .dlg{position:relative;width:min(840px,94vw);max-height:min(80vh,680px);background:#232428;border:1px solid #3c3e45;border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.65);display:flex;flex-direction:column;overflow:hidden}
 .h3ms-pk .pk-top{display:flex;align-items:center;justify-content:space-between;padding:12px 14px 8px;gap:10px}
 .h3ms-pk .pk-tabs{display:flex;gap:4px;align-items:center}
 .h3ms-pk .pk-tab{background:transparent;border:none;color:#9da0a8;font-size:13px;font-weight:600;padding:6px 12px;border-radius:8px;cursor:pointer}
@@ -512,7 +512,7 @@ const CSS = `
 .h3ms-pk .pk-up{display:inline-flex;align-items:center;gap:6px;background:#f2f2f3;color:#141416;border:none;border-radius:9px;padding:6px 13px;font-size:13px;font-weight:600;cursor:pointer}
 .h3ms-pk .pk-up:hover{background:#fff}
 .h3ms-pk .pk-up:disabled{opacity:.6;cursor:wait}
-.h3ms-pk .pk-bar{display:flex;align-items:center;gap:6px;padding:0 14px 10px}
+.h3ms-pk .pk-bar{display:flex;align-items:center;gap:6px;padding:0 14px 10px;border-bottom:1px solid #30323a}
 .h3ms-pk .pk-search{flex:1;display:flex;align-items:center;gap:6px;background:#1c1d21;border:1px solid #35373e;border-radius:8px;padding:5px 10px;min-width:0}
 .h3ms-pk .pk-search:focus-within{border-color:#5a8f6f}
 .h3ms-pk .pk-search input{flex:1;min-width:0;background:transparent;border:none;color:#eee;outline:none;font-size:13px}
@@ -522,8 +522,27 @@ const CSS = `
 .h3ms-pk .pk-vgrp{display:inline-flex;background:#1c1d21;border:1px solid #35373e;border-radius:8px;padding:2px;gap:2px}
 .h3ms-pk .pk-vbtn{background:transparent;border:none;color:#8b8e98;border-radius:6px;width:27px;height:25px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px}
 .h3ms-pk .pk-vbtn.on{background:#35373c;color:#fff}
-.h3ms-pk .pk-body{flex:1;min-height:220px;overflow:auto;padding:2px 14px 14px}
+.h3ms-pk .pk-main{flex:1;min-height:240px;display:flex;overflow:hidden}
+.h3ms-pk .pk-side{width:205px;flex:0 0 205px;border-right:1px solid #35373e;overflow:auto;padding:6px 6px 12px;background:#1e1f24}
+.h3ms-pk .pk-sgrp{font-size:11px;color:#7e828f;padding:8px 8px 3px;font-weight:600;letter-spacing:.3px}
+.h3ms-pk .pk-fnode{display:flex;align-items:center;gap:4px;padding:5px 7px;border-radius:6px;cursor:pointer;color:#c9ccd4;font-size:12px;white-space:nowrap}
+.h3ms-pk .pk-fnode:hover{background:#2a2c33;color:#fff}
+.h3ms-pk .pk-fnode.on{background:#353740;color:#fff;font-weight:600}
+.h3ms-pk .pk-ftog{width:14px;flex:0 0 14px;text-align:center;color:#8b8e98;font-size:10px;border-radius:4px;line-height:14px}
+.h3ms-pk .pk-ftog:hover{background:#3e414b;color:#fff}
+.h3ms-pk .pk-fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.h3ms-pk .pk-fcnt{font-size:11px;color:#8b8e98;flex:0 0 auto}
+.h3ms-pk .pk-right{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.h3ms-pk .pk-crumb{display:flex;align-items:center;gap:4px;padding:5px 14px 6px;font-size:12px;color:#9da0a8;border-bottom:1px solid #2d2f36;flex-wrap:wrap;background:#202126}
+.h3ms-pk .pk-cseg{cursor:pointer;color:#c9ccd4;border-radius:4px;padding:1px 5px}
+.h3ms-pk .pk-cseg:hover{background:#2d2f36;color:#fff}
+.h3ms-pk .pk-csep{color:#666a75}
+.h3ms-pk .pk-call{margin-left:auto;background:transparent;border:1px solid #3b3d45;color:#aeb2bd;border-radius:5px;padding:1px 8px;font-size:11px;cursor:pointer}
+.h3ms-pk .pk-call:hover{background:#2c2d33;color:#fff}
+.h3ms-pk .pk-body{flex:1;min-height:0;overflow:auto;padding:8px 14px 14px}
 .h3ms-pk .pk-empty{padding:48px 16px;text-align:center;color:#8b8e98;font-size:13px}
+.h3ms-pk .pk-ebtn{margin-top:10px;background:#2c2d33;border:1px solid #444750;color:#ddd;border-radius:7px;padding:5px 12px;cursor:pointer;font-size:12px}
+.h3ms-pk .pk-ebtn:hover{background:#363840;color:#fff}
 .h3ms-pk .pk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:10px}
 .h3ms-pk .pk-card{position:relative;border-radius:10px;padding:5px;border:1px solid transparent;cursor:pointer;display:flex;flex-direction:column}
 .h3ms-pk .pk-card:hover{background:#2d2f36}
@@ -537,6 +556,7 @@ const CSS = `
 .h3ms-pk .pk-card:hover .pk-zoom,.h3ms-pk .pk-row:hover .pk-zoom{opacity:1}
 .h3ms-pk .pk-name{margin-top:6px;font-size:12px;color:#e6e6e8;text-align:center;line-height:1.3;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .h3ms-pk .pk-meta{margin-top:2px;font-size:11px;color:#8b8e98;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h3ms-pk .pk-sub{margin-top:1px;font-size:10px;color:#7d8594;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .h3ms-pk .pk-list{display:flex;flex-direction:column;gap:4px}
 .h3ms-pk .pk-row{position:relative;display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;border:1px solid transparent;cursor:pointer}
 .h3ms-pk .pk-row:hover{background:#2d2f36}
@@ -555,6 +575,7 @@ const CSS = `
 .h3ms-pk .pk-btn.pri:disabled{opacity:.45;cursor:not-allowed}
 .h3ms-pk .pk-drop{position:absolute;inset:8px;border:2px dashed #6ad;border-radius:10px;background:rgba(24,30,38,.88);display:none;align-items:center;justify-content:center;font-size:15px;font-weight:600;color:#bfe;z-index:5;pointer-events:none}
 .h3ms-pk .dlg.dragging .pk-drop{display:flex}
+@media (max-width:640px){.h3ms-pk .pk-main{flex-direction:column}.h3ms-pk .pk-side{width:auto;flex:0 0 auto;max-height:130px;border-right:none;border-bottom:1px solid #35373e}}
  .h3ms .ve{border:1px solid #6a5a8a;border-radius:6px;margin-bottom:8px;background:#222}
 .h3ms .ve>summary{cursor:pointer;padding:7px 10px;font-weight:600;background:#2f2a3a;border-radius:6px;list-style:none;display:flex;gap:8px;align-items:center}
 .h3ms .ve>summary::before{content:"▸";color:#a9b}
@@ -874,7 +895,7 @@ function fmtBytes(n) {
     return `${(n / 1048576).toFixed(1)} MB`;
 }
 
-/** 官方 Nodes 2.0 风格素材库弹窗（全部 / 已导入 / 已生成 + 去重上传），支持 img / vid / aud，单选或最多 maxCount 个多选。 */
+/** 官方 Nodes 2.0 风格素材库弹窗（全部 / 已导入 / 已生成 + 子文件夹分类树 + 去重上传），支持 img / vid / aud，单选或最多 maxCount 个多选。 */
 export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, current = "", title = "" } = {}) {
     injectCss();
     const K = KINDS[kind] || KINDS.img;
@@ -889,6 +910,10 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
     let sortMode = _pkPrefs.sort;
     let viewMode = _pkPrefs.view;
     let selected = [];
+    let selectedFolder = { source: "all", dir: null };
+    const expandedDirs = new Set();
+    let expandedInited = false;
+    let vidObserver = null;
     let playingAudio = null;
     let playingBtn = null;
 
@@ -898,6 +923,10 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
             if (done) return;
             done = true;
             document.removeEventListener("keydown", onKey, true);
+            if (vidObserver) {
+                try { vidObserver.disconnect(); } catch (_) {}
+                vidObserver = null;
+            }
             if (playingAudio) {
                 try { playingAudio.pause(); } catch (_) {}
                 playingAudio = null;
@@ -912,15 +941,22 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
 
         // ---- 顶栏：全部 / 已导入 / 已生成 + 上传
         const tabBtns = {};
+        const setTab = (key) => {
+            source = key;
+            _pkPrefs.source = key;
+            if (selectedFolder.dir !== null && source !== "all" && selectedFolder.source !== source) {
+                selectedFolder = { source: "all", dir: null };
+            }
+            Object.entries(tabBtns).forEach(([k2, el2]) => el2.classList.toggle("on", k2 === source));
+        };
         const tabsBox = el("div", { class: "pk-tabs" });
         for (const [key, label] of [["all", "全部"], ["input", "已导入"], ["output", "已生成"]]) {
             const b = el("button", {
                 class: "pk-tab" + (source === key ? " on" : ""),
                 text: label,
                 onclick: () => {
-                    source = key;
-                    _pkPrefs.source = key;
-                    Object.entries(tabBtns).forEach(([k2, el2]) => el2.classList.toggle("on", k2 === source));
+                    setTab(key);
+                    renderFolderTree();
                     renderList();
                 },
             });
@@ -1029,7 +1065,13 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
         listBtn.addEventListener("click", () => setView("list"));
         gridBtn.addEventListener("click", () => setView("grid"));
 
+        const sideBox = el("div", { class: "pk-side" });
+        const crumbBox = el("div", { class: "pk-crumb", style: "display:none" });
         const bodyBox = el("div", { class: "pk-body" });
+        const mainBox = el("div", { class: "pk-main" }, [
+            sideBox,
+            el("div", { class: "pk-right" }, [crumbBox, bodyBox]),
+        ]);
         const footInfo = el("div", { class: "pk-finfo" });
         const okBtn = el("button", { class: "pk-btn pri", text: "确认添加", onclick: () => { if (selected.length) finish([...selected]); } });
         const cancelBtn = el("button", { class: "pk-btn", text: "取消", onclick: () => finish(null) });
@@ -1048,9 +1090,186 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
             }
         };
 
+        const buildTreeForSource = (items, src) => {
+            const root = { rootCount: 0, totalCount: 0, children: new Map() };
+            for (const it of items) {
+                if (it.source !== src) continue;
+                root.totalCount++;
+                const sub = String(it.subfolder || "").trim();
+                if (!sub) {
+                    root.rootCount++;
+                    continue;
+                }
+                const parts = sub.split("/").filter(Boolean);
+                let cur = root;
+                let acc = "";
+                for (let i = 0; i < parts.length; i++) {
+                    const seg = parts[i];
+                    acc = acc ? `${acc}/${seg}` : seg;
+                    let child = cur.children.get(seg);
+                    if (!child) {
+                        child = { path: acc, name: seg, directCount: 0, totalCount: 0, children: new Map() };
+                        cur.children.set(seg, child);
+                    }
+                    child.totalCount++;
+                    if (i === parts.length - 1) child.directCount++;
+                    cur = child;
+                }
+            }
+            return root;
+        };
+
+        const renderFolderTree = () => {
+            sideBox.textContent = "";
+            if (loading || errText) return;
+            const totalInTab = source === "all"
+                ? allItems.length
+                : allItems.filter((it) => it.source === source).length;
+            const allRow = el("div", {
+                class: "pk-fnode" + (selectedFolder.dir === null ? " on" : ""),
+                title: "显示当前分类下的全部文件",
+                onclick: () => {
+                    selectedFolder = { source: "all", dir: null };
+                    renderFolderTree();
+                    renderList();
+                },
+            }, [
+                el("span", { class: "pk-ftog" }),
+                el("span", { text: "📁" }),
+                el("span", { class: "pk-fname", text: "全部目录" }),
+                el("span", { class: "pk-fcnt", text: String(totalInTab) }),
+            ]);
+            sideBox.appendChild(allRow);
+
+            const sources = source === "all" ? ["input", "output"] : [source];
+            const renderNode = (src, node, depth) => {
+                const key = `${src}:${node.path}`;
+                const hasKids = node.children.size > 0;
+                const isExp = expandedDirs.has(key);
+                const isOn = selectedFolder.source === src && selectedFolder.dir === node.path;
+                const tog = el("span", {
+                    class: "pk-ftog",
+                    text: hasKids ? (isExp ? "▾" : "▸") : "",
+                    onclick: hasKids ? (e) => {
+                        e.stopPropagation();
+                        if (expandedDirs.has(key)) expandedDirs.delete(key);
+                        else expandedDirs.add(key);
+                        renderFolderTree();
+                    } : null,
+                });
+                const row = el("div", {
+                    class: "pk-fnode" + (isOn ? " on" : ""),
+                    style: `padding-left:${8 + depth * 12}px`,
+                    title: `${src === "output" ? "已生成" : "已导入"} / ${node.path}（${node.totalCount}）`,
+                    onclick: () => {
+                        selectedFolder = { source: src, dir: node.path };
+                        renderFolderTree();
+                        renderList();
+                    },
+                }, [
+                    tog,
+                    el("span", { text: "📁" }),
+                    el("span", { class: "pk-fname", text: node.name }),
+                    el("span", { class: "pk-fcnt", text: String(node.totalCount) }),
+                ]);
+                sideBox.appendChild(row);
+                if (hasKids && isExp) {
+                    const kids = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
+                    for (const ch of kids) renderNode(src, ch, depth + 1);
+                }
+            };
+
+            for (const src of sources) {
+                const tree = buildTreeForSource(allItems, src);
+                if (!tree.totalCount) continue;
+                if (source === "all") {
+                    sideBox.appendChild(el("div", { class: "pk-sgrp", text: src === "input" ? "已导入" : "已生成" }));
+                }
+                if (tree.rootCount > 0) {
+                    const isOn = selectedFolder.source === src && selectedFolder.dir === "";
+                    sideBox.appendChild(el("div", {
+                        class: "pk-fnode" + (isOn ? " on" : ""),
+                        style: "padding-left:8px",
+                        title: `${src === "output" ? "已生成" : "已导入"}根目录（${tree.rootCount}）`,
+                        onclick: () => {
+                            selectedFolder = { source: src, dir: "" };
+                            renderFolderTree();
+                            renderList();
+                        },
+                    }, [
+                        el("span", { class: "pk-ftog" }),
+                        el("span", { text: "📂" }),
+                        el("span", { class: "pk-fname", text: "根目录" }),
+                        el("span", { class: "pk-fcnt", text: String(tree.rootCount) }),
+                    ]));
+                }
+                const topKids = [...tree.children.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
+                for (const ch of topKids) renderNode(src, ch, 0);
+            }
+        };
+
+        const renderCrumb = () => {
+            crumbBox.textContent = "";
+            if (selectedFolder.dir === null) {
+                crumbBox.style.display = "none";
+                return;
+            }
+            crumbBox.style.display = "";
+            const srcLabel = selectedFolder.source === "output" ? "已生成" : "已导入";
+            crumbBox.appendChild(el("span", {
+                class: "pk-cseg",
+                text: srcLabel,
+                onclick: () => {
+                    setTab(selectedFolder.source);
+                    selectedFolder = { source: "all", dir: null };
+                    renderFolderTree();
+                    renderList();
+                },
+            }));
+            if (selectedFolder.dir === "") {
+                crumbBox.appendChild(el("span", { class: "pk-csep", text: "/" }));
+                crumbBox.appendChild(el("span", { class: "pk-cseg", text: "根目录" }));
+            } else {
+                const parts = selectedFolder.dir.split("/").filter(Boolean);
+                let acc = "";
+                for (const seg of parts) {
+                    acc = acc ? `${acc}/${seg}` : seg;
+                    const targetDir = acc;
+                    crumbBox.appendChild(el("span", { class: "pk-csep", text: "/" }));
+                    crumbBox.appendChild(el("span", {
+                        class: "pk-cseg",
+                        text: seg,
+                        onclick: () => {
+                            selectedFolder = { source: selectedFolder.source, dir: targetDir };
+                            renderFolderTree();
+                            renderList();
+                        },
+                    }));
+                }
+            }
+            crumbBox.appendChild(el("button", {
+                class: "pk-call",
+                text: "返回全部",
+                onclick: () => {
+                    selectedFolder = { source: "all", dir: null };
+                    renderFolderTree();
+                    renderList();
+                },
+            }));
+        };
+
         const filteredItems = () => {
             let arr = allItems.filter((it) => {
                 if (source !== "all" && it.source !== source) return false;
+                if (selectedFolder.dir !== null) {
+                    if (it.source !== selectedFolder.source) return false;
+                    const sub = it.subfolder || "";
+                    if (selectedFolder.dir === "") {
+                        if (sub) return false;
+                    } else if (sub !== selectedFolder.dir && !sub.startsWith(selectedFolder.dir + "/")) {
+                        return false;
+                    }
+                }
                 if (query) {
                     const hay = `${it.name} ${it.rel}`.toLowerCase();
                     if (!hay.includes(query)) return false;
@@ -1108,6 +1327,23 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
             updateFoot(filteredItems().length);
         };
 
+        const resetVidObserver = () => {
+            if (vidObserver) {
+                try { vidObserver.disconnect(); } catch (_) {}
+                vidObserver = null;
+            }
+            if (kind !== "vid" || typeof IntersectionObserver === "undefined") return;
+            vidObserver = new IntersectionObserver((entries) => {
+                for (const ent of entries) {
+                    if (!ent.isIntersecting) continue;
+                    const v = ent.target;
+                    const ds = v.dataset?.src;
+                    if (ds && !v.getAttribute("src")) v.src = ds;
+                    vidObserver.unobserve(v);
+                }
+            }, { root: bodyBox, rootMargin: "200px" });
+        };
+
         const renderThumb = (it, metaEl, isRow) => {
             const url = viewUrl(it.value);
             if (kind === "img") {
@@ -1122,7 +1358,14 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
                 return img;
             }
             if (kind === "vid") {
-                const v = el("video", { src: `${url}#t=0.1`, muted: "muted", preload: "metadata" });
+                const v = el("video", { muted: "muted", preload: "metadata" });
+                const srcUrl = `${url}#t=0.1`;
+                if (vidObserver) {
+                    v.dataset.src = srcUrl;
+                    vidObserver.observe(v);
+                } else {
+                    v.src = srcUrl;
+                }
                 v.addEventListener("loadedmetadata", () => {
                     const parts = [];
                     if (v.videoWidth && v.videoHeight) parts.push(`${v.videoWidth}×${v.videoHeight}`);
@@ -1137,6 +1380,8 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
         };
 
         const renderList = () => {
+            resetVidObserver();
+            renderCrumb();
             bodyBox.textContent = "";
             if (loading) {
                 bodyBox.appendChild(el("div", { class: "pk-empty", text: "加载素材中…" }));
@@ -1151,7 +1396,21 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
             const items = filteredItems();
             updateFoot(items.length);
             if (!items.length) {
-                bodyBox.appendChild(el("div", { class: "pk-empty", text: query ? "没有匹配的素材，试试清空搜索或点右上角「上传」。" : "当前分类下还没有素材，点右上角「上传」或拖入文件即可导入。" }));
+                const emptyEl = el("div", { class: "pk-empty" }, [
+                    el("div", { text: query ? "没有匹配的素材，试试清空搜索或点右上角「上传」。" : "当前目录下还没有素材，点右上角「上传」或拖入文件即可导入。" }),
+                ]);
+                if (selectedFolder.dir !== null && query) {
+                    emptyEl.appendChild(el("button", {
+                        class: "pk-ebtn",
+                        text: "在全部目录中搜索",
+                        onclick: () => {
+                            selectedFolder = { source: "all", dir: null };
+                            renderFolderTree();
+                            renderList();
+                        },
+                    }));
+                }
+                bodyBox.appendChild(emptyEl);
                 return;
             }
             if (viewMode === "list") {
@@ -1223,6 +1482,7 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
                     el("div", { class: "pk-thumb" }, thumbChildren),
                     el("div", { class: "pk-name", text: it.name }),
                     metaEl,
+                    it.subfolder ? el("div", { class: "pk-sub", text: it.subfolder, title: it.subfolder }) : null,
                 ]);
                 if (multiple) cardEl.addEventListener("dblclick", () => finish([it.value]));
                 grid.appendChild(cardEl);
@@ -1233,6 +1493,7 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
         const fetchMedia = async () => {
             loading = true;
             errText = "";
+            renderFolderTree();
             renderList();
             try {
                 const r = await api.fetchApi(`/h3/media?kind=${encodeURIComponent(kind)}`);
@@ -1240,10 +1501,18 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
                 const j = await r.json();
                 if (!j?.ok) throw new Error(j?.error || "未知错误");
                 allItems = Array.isArray(j.items) ? j.items : [];
+                if (!expandedInited) {
+                    expandedInited = true;
+                    for (const src of ["input", "output"]) {
+                        const tree = buildTreeForSource(allItems, src);
+                        for (const ch of tree.children.values()) expandedDirs.add(`${src}:${ch.path}`);
+                    }
+                }
             } catch (err) {
                 errText = err?.message || String(err);
             } finally {
                 loading = false;
+                renderFolderTree();
                 renderList();
             }
         };
@@ -1299,7 +1568,7 @@ export function openMediaPicker({ kind = "img", multiple = false, maxCount = 1, 
                 refBtn,
                 el("div", { class: "pk-vgrp" }, [listBtn, gridBtn]),
             ]),
-            bodyBox,
+            mainBox,
             footBox,
         );
         overlay.appendChild(dlg);

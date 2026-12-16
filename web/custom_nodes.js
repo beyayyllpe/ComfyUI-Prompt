@@ -477,6 +477,18 @@ app.registerExtension({
           args = [{ ...info, widgets_values: wv }, ...Array.prototype.slice.call(arguments, 1)];
         }
       }
+      if (
+        isLocalizer &&
+        info &&
+        !info?.properties?.cn_values &&
+        Array.isArray(info?.widgets_values) &&
+        info.widgets_values.length === 16
+      ) {
+        const wv = info.widgets_values.slice();
+        wv.splice(9, 1);
+        wv.splice(3, 5);
+        args = [{ ...info, widgets_values: wv }, ...Array.prototype.slice.call(arguments, 1)];
+      }
       const r = onConfigure?.apply(this, args);
       const self = this;
       if (DYNAMIC_IMG_TYPES[nodeData.name]) {

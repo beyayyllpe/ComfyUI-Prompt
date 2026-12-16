@@ -26,7 +26,7 @@
 | :--- | :--- | :--- |
 | ✨ 提示词翻译（扩写/翻译） | `AIPromptTranslator` | 按目标模型规范（FLUX / Qwen / Z-Image / SDXL / Kontext 等）直出中英双语提示词与负面词；支持最多 10 张参考图反推/改图。 |
 | ✨ 提示词翻译（含CLIP编码） | `AIPromptTranslatorCLIP` | 同上，直接输出 `CONDITIONING` 正负条件。 |
-| 🎬 视频提示词（AI当导演） | `VideoPromptWriter` | 基于 ComfyUI V3 schema（`io.Autogrow`）。支持 `motion_transfer` 六宫格源视频抽帧迁移、多段滚动记忆（`output/h3_prompt_memory/`）、防死黑词清洗与 `固定` 模式磁盘指纹缓存。 |
+| 🎬 视频提示词（AI当导演） | `VideoPromptWriter` | 基于 ComfyUI V3 schema（`io.Autogrow`）。内置六轴全息电影导演指令（宏观微粒光场→微观肤质毛孔→刺绣面料→前中远景→手眼脚重心→DP运镜→远中近三层声景/台词/节奏配乐）；支持 `motion_transfer` 六宫格源视频抽帧迁移、多段滚动记忆（`output/h3_prompt_memory/`）、防死黑词清洗与 `固定` 模式磁盘指纹缓存。 |
 | 📝 多行提示词（逐条出图） | `PromptLineList` | 按行批量输出提示词列表，内置中文视角简写转英文（多视图/LoRA 测试）。 |
 
 ### 2. H3 多段编排与潜空间续接
@@ -36,7 +36,7 @@
 | H3 批量添加引导 | `H3BatchAddGuide` | 按 `17k+5` 像素帧网格（`copy/guide` 向下对齐、`image_guide` 向上对齐 `17m`）批量写入本段帧级引导图与参考视频引导，按目标 `latent` 实际尺寸裁切。 |
 | H3 潜空间前缀复制 | `MiniMaxH3LatentPrefixCopy` | 读取上一段潜空间做 `复制 / 引导 / 图片引导 / 硬切` 及音视频 `noise_mask` 前缀锁定，仅清理完全落在锁区内的冲突锚点，保留跨段整段视频引导。 |
 | H3 潜空间保存 | `MiniMaxH3LatentSave` | 将当前段潜空间与对齐校验状态写入 `output/h3_latent_chain/` 并登记 `output/h3_tasks/<task>.json`。 |
-| H3 音视频潜空间分离 | `H3SeparateAVLatent` | 将 H3 `NestedTensor` 联合潜空间拆分为独立视频潜空间 `[B,24,T,H,W]` 与音频潜空间 `[B,32,2,L]`（保留各自 `noise_mask`）。 |
+| H3 音视频latent分离 | `H3SeparateAVLatent` | 将 H3 `NestedTensor` 联合潜空间拆分为独立视频潜空间 `[B,24,T,H,W]` 与音频潜空间 `[B,32,2,L]`（保留各自 `noise_mask`）。 |
 | H3 视频合并 | `H3VideoMerge` | 裁除段间重叠帧，默认开启 `接缝过渡` 做末端 22 帧 smoothstep 音画交叉淡化与自动光影/色温对齐；合成 `output/video/` 成片并内嵌 `prompt`/`workflow` 元数据。 |
 | H3 释放内存 | `H3FreeMemory` | 节点串联透传，按开关卸载模型、清理显存缓存、`gc.collect` 与 Linux `malloc_trim`。 |
 
@@ -44,7 +44,7 @@
 | 显示名 | 内部类名 | 核心功能与关键约定 |
 | :--- | :--- | :--- |
 | H3 人脸追踪提取 | `H3FaceExtract` | SCRFD 扫脸（高清自动 2×2 分块）+ ArcFace 认人 + 5 点相似摆正 + **3 帧滑窗中值去尖峰 + 零相位 One-Euro 防抖**。支持多人 `2×2`/`3×3` 宫格提取与 `BORDER_REPLICATE` 越界防镜像；`对齐H3帧网格` 默认 `False` 适配超分与通用修复。 |
-| H3 主体还原 | `MVEx_SubjectUncropEnhanced` | 接 `人脸数据包` 走无痕人脸贴回：**Tier-1** SCRFD 平滑粗对齐 + 相关性自校验兜底防大角度歪头拉偏；**Tier-2** 256px 内脸五官旋转椭圆欧氏 ECC（四重平滑门控）消除 24Hz 锯齿跳动；BiSeNet 19 类语义防遮挡 + 256 连续外廓 7 帧时序锁边消除热浪沸腾 + 64×64 时序光影与微颗粒匹配 + 3 层拉普拉斯融合。不接 `人脸数据包` 走通用 4K 双遍遮罩还原。 |
+| H3 主体还原 | `MVEx_SubjectUncropEnhanced` | 接 `人脸数据包` 走自适应真人肤质精修与无痕贴回：**Tier-1** SCRFD 平滑粗对齐 + 相关性自校验兜底防大角度歪头拉偏；**Tier-2** 256px 内脸五官旋转椭圆欧氏 ECC（四重平滑门控）消除 24Hz 锯齿跳动；`真人肤质精修` 默认分时加载 `FaceUpDAT` 3 帧稳像 + 2K 参考脸微浮雕 + 解剖毛孔与去黄牙齿；BiSeNet 纯肤色归一化闭环锁光消除批次闪光 + 五官豁免与鼻孔垫底人中横向去刺 + 3~6 层动态金字塔及远景 `INTER_AREA+LANCZOS4` 保锐贴回。不接 `人脸数据包` 走通用 4K 双遍遮罩还原。 |
 | H3 视频对比 | `H3VideoCompare` | 支持最多 3 路视频 + 参考图/遮罩/音频同屏审片，提供左右/上下卷帘、并排/三屏、`C` 闪切、热力图增益、`Z` 放大镜、A-B 循环与高分辨率对比 MP4 导出。 |
 
 ### 4. 界面汉化

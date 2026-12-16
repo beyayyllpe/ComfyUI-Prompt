@@ -727,7 +727,8 @@ def build_bisenet_face_mask(
     orig_face_px: float,
     expand_factor: float,
     kps_crop: Optional[np.ndarray] = None,
-) -> np.ndarray:
+    return_classes: bool = False,
+):
     """
     在对齐特写图上生成精准人脸遮罩并自动扣除原图前景遮挡物（手、话筒、衣物、垂发）：
     - 在修复后清晰图上取干净的语义五官边界；
@@ -759,11 +760,15 @@ def build_bisenet_face_mask(
 
     # 安全校验：若解析面积异常过小（极端大侧脸/低光照导致 BiSeNet 失灵），回退解剖遮罩
     if int(m_rep.sum()) < 512 * 512 * 0.012:
-        return build_anatomical_face_mask_from_kps(
+        fallback_m = build_anatomical_face_mask_from_kps(
             h, kps_crop, expand_factor=expand_factor, include_hair=(mask_mode == "脸部+头发")
         )
+        if return_classes:
+            return fallback_m, cls_rep, None
+        return fallback_m
 
     m_f = m_rep.astype(np.float32)
+    cls_orig: Optional[np.ndarray] = None
 
     # 防遮挡：仅在「纯脸部（防遮挡）」或「脸部+耳颈」时扣除手/话筒/衣物/头发遮挡（软衰减防硬断崖）
     if mask_mode != "脸部+头发":
@@ -801,6 +806,8 @@ def build_bisenet_face_mask(
                     org_occ = cv2.dilate(org_occ, _ellipse_kernel(5))
                     org_occ_soft = cv2.GaussianBlur(org_occ.astype(np.float32), (0, 0), 2.0)
                     m_f *= np.clip(1.0 - org_occ_soft, 0.0, 1.0)
+    elif return_classes:
+        cls_orig = parser.parse(orig_crop_u8)
 
     # 限制在基于当前帧真实关键点的安全鹅蛋脸包络内（排除伸入边缘的手臂皮肤误识别）
     if kps_512 is not None:
@@ -813,7 +820,63 @@ def build_bisenet_face_mask(
     m_f = m_f * np.clip(safety * 2.0, 0.0, 1.0)
     if h != 512 or w != 512:
         m_f = cv2.resize(m_f, (w, h), interpolation=cv2.INTER_LINEAR)
-    return np.clip(m_f, 0.0, 1.0).astype(np.float32)
+    out_m = np.clip(m_f, 0.0, 1.0).astype(np.float32)
+    if return_classes:
+        return out_m, cls_rep, cls_orig
+    return out_m
+
+
+def extract_reference_detail_map(
+    ref_u8: np.ndarray,
+    detector: SCRFDDetector,
+    expand_factor: float = 1.6,
+    target_size: int = 512,
+) -> Optional[np.ndarray]:
+    """
+    从高清参考人脸中提取绑定在标准五官坐标系的无光照皮肤毛孔/唇纹微浮雕高频图（float16, [target_size, target_size]）。
+    通过局部包络归一化与双曲正切软限幅，剔除硬边阶跃（发丝/鼻孔影），只保留纯净皮肤真微肌理。
+    """
+    if ref_u8 is None or detector is None:
+        return None
+    try:
+        dets = detector.detect(ref_u8, det_thresh=0.30, min_face_px=16, enable_tiled_boost=True)
+    except Exception:
+        return None
+    if not dets:
+        return None
+
+    def _rank(d):
+        bw = max(1.0, float(d["bbox"][2] - d["bbox"][0]))
+        bh = max(1.0, float(d["bbox"][3] - d["bbox"][1]))
+        kps = d["kps"]
+        eye_dx = abs(float(kps[1][0] - kps[0][0]))
+        eye_mid_x = 0.5 * (float(kps[0][0]) + float(kps[1][0]))
+        nose_off = abs(float(kps[2][0]) - eye_mid_x) / max(eye_dx, 1.0)
+        frontal_bonus = max(0.25, 1.0 - 0.85 * nose_off) * min(1.0, (eye_dx / bw) / 0.28)
+        return (bw * bh) * (float(d["score"]) ** 2) * frontal_bonus
+
+    best = max(dets, key=_rank)
+    sz = int(max(128, target_size))
+    dst_kps = canonical_landmarks(sz, float(expand_factor))
+    M = _similarity_from_kps(best["kps"], dst_kps)
+    aligned = cv2.warpAffine(ref_u8, M, (sz, sz), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+    rgb_f = aligned.astype(np.float32) / 255.0
+    y = (0.299 * rgb_f[..., 0] + 0.587 * rgb_f[..., 1] + 0.114 * rgb_f[..., 2]).astype(np.float32)
+
+    g07 = cv2.GaussianBlur(y, (0, 0), 0.7)
+    g20 = cv2.GaussianBlur(y, (0, 0), 2.0)
+    g46 = cv2.GaussianBlur(y, (0, 0), 4.6)
+    g_env = np.maximum(cv2.GaussianBlur(y, (0, 0), 6.0), 0.18)
+
+    fine = (g07 - g20) / g_env
+    mid = (g20 - g46) / g_env
+    detail = 0.72 * fine + 0.42 * mid
+    # 剔除发丝、鼻翼影、高光边缘的强阶跃，只留纯净真毛孔/唇纹微浮雕
+    detail = 0.035 * np.tanh(detail / 0.035)
+    # 若参考图本身是极低清模糊图导致无纹理，过滤掉无效全零图
+    if float(np.std(detail)) < 1e-4:
+        return None
+    return detail.astype(np.float16)
 
 
 # ─── 相似变换（Umeyama 无剪切）+ One-Euro 平滑 ─────────────────────────────────

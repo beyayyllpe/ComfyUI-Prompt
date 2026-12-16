@@ -284,8 +284,9 @@ def _pyr_up(tensor_hwc, target_h, target_w):
 
 
 def _laplacian_blend(fg, bg, alpha, levels=3):
-    """3 层拉普拉斯金字塔多频段融合（高频保持锐利贴合，低频跨羽化带平滑过渡）。"""
+    """自适应多层拉普拉斯金字塔多频段融合（高频保持锐利贴合，低频跨羽化带平滑过渡）。"""
     h, w = int(fg.shape[0]), int(fg.shape[1])
+    eff_levels = max(2, min(int(levels), 6))
     if min(h, w) < 24:
         a = alpha[..., None]
         return fg * a + bg * (1.0 - a)
@@ -293,7 +294,7 @@ def _laplacian_blend(fg, bg, alpha, levels=3):
     g_fg = [fg]
     g_bg = [bg]
     g_m = [alpha]
-    for _ in range(levels):
+    for _ in range(eff_levels):
         if min(int(g_fg[-1].shape[0]), int(g_fg[-1].shape[1])) < 8:
             break
         g_fg.append(_pyr_down(g_fg[-1]))
@@ -678,8 +679,9 @@ def _temporal_gaussian_1d(
 def _feather_outer_and_occ_256(
     m_raw_256: np.ndarray,
     feather_px_256: float,
+    expand_factor: float = 1.6,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """将单帧原始遮罩拆分为连续外轮廓羽化场与内部防遮挡保留因子（先空间羽化，再做时序平滑）。"""
+    """将单帧原始遮罩拆分为连续外轮廓 C2 宽羽化场与内部防遮挡保留因子（下颌自动加宽，先空间羽化再时序平滑）。"""
     m_clamped = np.clip(m_raw_256, 0.0, 1.0).astype(np.float32)
     m_bin = (m_clamped >= 0.40).astype(np.uint8)
     if int(m_bin.sum()) == 0:
@@ -691,10 +693,464 @@ def _feather_outer_and_occ_256(
     else:
         m_outer = m_bin
     dt = cv2.distanceTransform(m_outer, cv2.DIST_L2, 5)
-    t_in = np.clip(dt / max(float(feather_px_256), 1.5), 0.0, 1.0)
-    alpha_outer = (t_in * t_in * (3.0 - 2.0 * t_in)).astype(np.float32)
+    # 若上游裁剪外扩偏紧（<1.5），适当放宽羽化带并用下颌 1.3x 渐变过渡消除贴回边缘紧绷感
+    exp_boost = 1.0 + max(0.0, 1.50 - float(expand_factor)) * 0.60
+    base_f = max(float(feather_px_256) * exp_boost, 2.0)
+    yy = np.linspace(0.0, 1.0, m_outer.shape[0], dtype=np.float32)[:, None]
+    jaw_mult = (1.0 + 0.30 * np.clip((yy - 0.48) / 0.25, 0.0, 1.0)).astype(np.float32)
+    t_in = np.clip(dt / np.maximum(base_f * jaw_mult, 2.0), 0.0, 1.0)
+    # Quintic smootherstep C2 连续过渡，杜绝梯度折线边界
+    alpha_outer = (t_in * t_in * t_in * (10.0 + t_in * (-15.0 + 6.0 * t_in))).astype(np.float32)
     occ_keep = np.where(m_outer > 0, np.clip(m_clamped / 0.45, 0.0, 1.0), 1.0).astype(np.float32)
     return alpha_outer, occ_keep
+
+
+def _normalized_blur_64(img64: np.ndarray, weight64: np.ndarray, sigma: float = 4.5) -> np.ndarray:
+    """在 64×64 网格上用纯皮肤归一化卷积提取平滑光照场，彻底隔绝张嘴黑腔与黑发污染。"""
+    w = np.clip(weight64.astype(np.float32), 0.0, 1.0)
+    w_sum = float(w.sum())
+    if w_sum >= 4.0:
+        # 用有效像素加权中位数作无权重外围兜底基准
+        valid_mask = w > 0.25
+        fallback = np.median(img64[valid_mask], axis=0) if int(valid_mask.sum()) >= 4 else np.median(img64.reshape(-1, 3), axis=0)
+    else:
+        fallback = np.median(img64.reshape(-1, 3), axis=0)
+    num = cv2.GaussianBlur(img64 * w[..., None], (0, 0), sigma)
+    den = cv2.GaussianBlur(w, (0, 0), sigma)
+    conf = np.clip(den / 0.12, 0.0, 1.0)[..., None]
+    local_mean = num / np.maximum(den[..., None], 1e-4)
+    return (conf * local_mean + (1.0 - conf) * fallback.reshape(1, 1, 3)).astype(np.float32)
+
+
+def _load_auto_face_upscaler(device: torch.device) -> Tuple[Optional[Any], str]:
+    """按优先级自动加载本地人脸/人像超分模型（FaceUpDAT 首选，无模型时静默回退程序化真肤质）。"""
+    try:
+        import folder_paths
+        import comfy.utils
+        from spandrel import ModelLoader, ImageModelDescriptor
+    except Exception as exc:
+        _LOG.info("[H3 主体还原·真肤质] 超分依赖不可用（%s），将仅使用参考人脸与自适应纹理合成。", exc)
+        return None, ""
+
+    try:
+        from spandrel_extra_arches import EXTRA_REGISTRY
+        from spandrel import MAIN_REGISTRY
+
+        MAIN_REGISTRY.add(*EXTRA_REGISTRY)
+    except Exception:
+        pass
+
+    try:
+        names = list(folder_paths.get_filename_list("upscale_models") or [])
+    except Exception:
+        names = []
+    if not names:
+        return None, ""
+
+    priorities = ("faceupdat", "faceup", "remacri", "siax", "ultrasharp", "realesrgan")
+    chosen = ""
+    for kw in priorities:
+        for nm in names:
+            if kw in nm.lower():
+                chosen = nm
+                break
+        if chosen:
+            break
+    if not chosen:
+        return None, ""
+
+    try:
+        path = folder_paths.get_full_path("upscale_models", chosen)
+        if not path:
+            return None, ""
+        sd = comfy.utils.load_torch_file(path, safe_load=True)
+        if "module.layers.0.residual_group.blocks.0.norm1.weight" in sd:
+            sd = comfy.utils.state_dict_prefix_replace(sd, {"module.": ""})
+        desc = ModelLoader().load_from_state_dict(sd).eval()
+        if not isinstance(desc, ImageModelDescriptor):
+            return None, ""
+        desc.model.to(device)
+        return desc, chosen
+    except Exception as exc:
+        _LOG.warning("[H3 主体还原·真肤质] 加载超分模型 %s 失败（%s），已平滑回退。", chosen, exc)
+        return None, ""
+
+
+def _run_face_upscaler_aligned_seq(
+    upscaler: Any,
+    aligned_crops_u8: List[np.ndarray],
+    work_sz: int,
+    device: torch.device,
+) -> List[np.ndarray]:
+    """
+    先缩至 256×256 剥离 H3 视频 VAE 塑料蜡感中频，再批量送入 FaceUpDAT/人像超分模型重塑真毛孔与五官高频，
+    并在标准对齐空间内做 3 帧运动自适应时域稳像锁死纹理（零 24Hz 闪烁、零运动拖影）。
+    """
+    n_f = len(aligned_crops_u8)
+    if n_f == 0:
+        return []
+    model_scale = max(1, int(getattr(upscaler, "scale", 4)))
+    in_edge = max(128, min(256, work_sz // model_scale)) if model_scale >= 2 else 256
+    batch_sz = 6 if device.type == "cuda" else 2
+    raw_outs: List[np.ndarray] = []
+
+    with torch.no_grad():
+        for start in range(0, n_f, batch_sz):
+            chunk = aligned_crops_u8[start : start + batch_sz]
+            imgs_in = []
+            for cu8 in chunk:
+                c_ds = cv2.resize(cu8, (in_edge, in_edge), interpolation=cv2.INTER_AREA) if cu8.shape[:2] != (in_edge, in_edge) else cu8
+                imgs_in.append(c_ds.astype(np.float32) / 255.0)
+            t_in = torch.from_numpy(np.stack(imgs_in, axis=0)).movedim(-1, 1).to(device=device, dtype=torch.float32)
+            t_out = upscaler(t_in).clamp(0.0, 1.0)
+            if int(t_out.shape[-2]) != work_sz or int(t_out.shape[-1]) != work_sz:
+                t_out = F.interpolate(t_out, size=(work_sz, work_sz), mode="area" if int(t_out.shape[-2]) > work_sz else "bicubic")
+            out_np = (t_out.movedim(1, -1).detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
+            for k in range(out_np.shape[0]):
+                raw_outs.append(np.ascontiguousarray(out_np[k]))
+            del t_in, t_out, out_np
+
+    if n_f < 3:
+        return raw_outs
+
+    # 对齐空间内 3 帧运动门控细节稳像：静止皮肤毛孔稳稳锁死，眨眼/说话瞬间细节绝不拖影
+    blur_sig = 3.8 * (float(work_sz) / 512.0)
+    motion_sig = 2.4 * (float(work_sz) / 512.0)
+    lows: List[np.ndarray] = []
+    hfs: List[np.ndarray] = []
+    m_lows: List[np.ndarray] = []
+    for i in range(n_f):
+        df = raw_outs[i].astype(np.float32) / 255.0
+        dl = cv2.GaussianBlur(df, (0, 0), blur_sig)
+        lows.append(dl)
+        hfs.append(df - dl)
+        bf = cv2.resize(aligned_crops_u8[i], (work_sz, work_sz), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0 if aligned_crops_u8[i].shape[:2] != (work_sz, work_sz) else aligned_crops_u8[i].astype(np.float32) / 255.0
+        m_lows.append(cv2.GaussianBlur(bf, (0, 0), motion_sig))
+
+    locked_outs: List[np.ndarray] = [raw_outs[0]]
+    for i in range(1, n_f - 1):
+        md_prev = np.max(np.abs(m_lows[i] - m_lows[i - 1]), axis=-1)
+        md_next = np.max(np.abs(m_lows[i + 1] - m_lows[i]), axis=-1)
+        mot = np.maximum(md_prev, md_next)
+        g_still = np.clip((0.032 - mot) / 0.018, 0.0, 1.0)[..., None]
+        hf_sm = 0.25 * hfs[i - 1] + 0.50 * hfs[i] + 0.25 * hfs[i + 1]
+        hf_mix = hfs[i] + 0.55 * g_still * (hf_sm - hfs[i])
+        rec = np.clip(lows[i] + hf_mix, 0.0, 1.0)
+        locked_outs.append(np.clip(rec * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
+    locked_outs.append(raw_outs[-1])
+    return locked_outs
+
+
+_SKIN_RELIEF_CACHE: Dict[Tuple[int, int], np.ndarray] = {}
+
+
+def _build_canonical_skin_relief(work_sz: int, expand_factor: float) -> np.ndarray:
+    """
+    在标准对齐人脸坐标系 [work_sz, work_sz] 上生成确定性、逐帧物理锁定在脸部的解剖学真皮微浮雕场（零 24Hz 闪烁）：
+    - Multi-scale 细胞状毛孔凹陷（T区/鼻翼更致密，脸颊/额头微椭圆舒展）+ 光影侧打高光棱边（微米级立体凹凸感）；
+    - 极微弱交织皮沟网 + 14px 柔和生理微斑驳（打破 AI 磨皮“均匀蜡板感”）。
+    """
+    exp_q = int(round(float(expand_factor) * 100.0))
+    key = (int(work_sz), exp_q)
+    cached = _SKIN_RELIEF_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    sz = int(work_sz)
+    rng = np.random.default_rng(42017)
+
+    # 1. 多尺度柔和孔洞点（模拟真实毛孔：稀疏于白噪，先稀疏点阵再按物理孔径渲染，零雪花感）
+    # 以 1024px 特写为基准（512px 自动缩放保持真实物理像素密度）
+    sc = float(sz) / 1024.0
+    # 主毛孔层：约每 ~6.5px 一颗微孔（随机抖动网格避免规律棋盘纹）
+    step1 = max(3, int(round(6.2 * sc)))
+    gh1, gw1 = sz // step1, sz // step1
+    grid_y, grid_x = np.mgrid[0:gh1, 0:gw1].astype(np.float32)
+    jy = rng.uniform(-0.38, 0.38, size=(gh1, gw1)).astype(np.float32)
+    jx = rng.uniform(-0.38, 0.38, size=(gh1, gw1)).astype(np.float32)
+    py = np.clip(((grid_y + 0.5 + jy) * step1).round().astype(np.int32), 0, sz - 1)
+    px = np.clip(((grid_x + 0.5 + jx) * step1).round().astype(np.int32), 0, sz - 1)
+    amp1 = rng.uniform(0.45, 1.0, size=(gh1, gw1)).astype(np.float32)
+    pits1 = np.zeros((sz, sz), dtype=np.float32)
+    pits1[py.ravel(), px.ravel()] = amp1.ravel()
+
+    # 用斜向差分核塑造真实侧光立体凹坑：暗孔心 + 轻微受光边缘反光
+    pore_blur = cv2.GaussianBlur(pits1, (0, 0), max(0.85, 1.25 * sc))
+    pore_blur /= max(float(pore_blur.std()), 1e-6)
+    pore_rim = cv2.GaussianBlur(pits1, (0, 0), max(1.8, 2.7 * sc))
+    pore_rim /= max(float(pore_rim.std()), 1e-6)
+    # 凹陷中心负向微暗、周围微凸受光：(-1.0 * center + 0.55 * rim)
+    pore_bump = (-0.75 * pore_blur + 0.45 * pore_rim).astype(np.float32)
+    # 轻微斜向微起伏方向导数，呈现自然斜射日光下的微立体感
+    gx = cv2.Sobel(pore_blur, cv2.CV_32F, 1, 0, ksize=3) * 0.14
+    gy = cv2.Sobel(pore_blur, cv2.CV_32F, 0, 1, ksize=3) * 0.18
+    pores_relief = (pore_bump - 0.5 * gx - 0.6 * gy)
+
+    # 2. 次级细毛孔 & 微皮沟纹理（略精细 ~3.6px 尺度 + 微小有机分布）
+    n2 = rng.normal(0.0, 1.0, size=(sz, sz)).astype(np.float32)
+    micro_tex = cv2.GaussianBlur(n2, (0, 0), max(0.75, 1.05 * sc)) - cv2.GaussianBlur(n2, (0, 0), max(1.9, 2.8 * sc))
+    micro_tex /= max(float(micro_tex.std()), 1e-6)
+
+    # 3. 14px 有机微肌理慢变（消除蜡像/硅胶表面过度一致的平面感）
+    low_var = cv2.GaussianBlur(n2, (0, 0), max(3.5, 6.5 * sc)) - cv2.GaussianBlur(n2, (0, 0), max(9.0, 16.0 * sc))
+    low_var /= max(float(low_var.std()), 1e-6)
+
+    # 4. 脸部区域空间密度调制：T区/鼻梁毛孔稍细密，苹果肌自然舒展，太阳穴/外缘轻柔减弱
+    kps = fc.canonical_landmarks(sz, float(expand_factor))
+    nose_pt = kps[2]
+    yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32)
+    d_nose = np.hypot(xx - float(nose_pt[0]), (yy - float(nose_pt[1])) * 0.85) / max(float(sz) * 0.28, 1.0)
+    t_zone = np.exp(-0.5 * (d_nose ** 2)).astype(np.float32)
+    zone_gain = 0.85 + 0.35 * t_zone
+
+    # 合成标准化物理相对微浮雕（标准差 ~0.017 相对亮度，实际注入时再按缺损度与受光自适应调节）
+    relief = (0.0125 * pores_relief + 0.0085 * micro_tex + 0.0055 * low_var) * zone_gain
+    relief = (0.048 * np.tanh(relief / 0.048)).astype(np.float32)
+    relief.setflags(write=False)
+    if len(_SKIN_RELIEF_CACHE) >= 8:
+        _SKIN_RELIEF_CACHE.clear()
+    _SKIN_RELIEF_CACHE[key] = relief
+    return relief
+
+
+def _despike_hallucinated_filaments(
+    rep_f32: np.ndarray,
+    orig_f32: np.ndarray,
+    dlow_work: Optional[np.ndarray],
+    cls_512: Optional[np.ndarray],
+) -> np.ndarray:
+    """
+    瞬态高光幻觉去刺器：
+    1) 在鼻孔下方到上唇峰之间的人中窄走廊（philtrum），用横向 1D 开运算精准消掉任何竖向亮白拉丝异物（哪怕原片底图已有淡痕）；
+    2) 在其余皮肤/唇部区域，对比闭环光照对齐后的原图，只压制原图本不存在的新生窄条亮斑，100% 保护牙齿(11)、双眼(4,5)与原生光泽。
+    """
+    if cls_512 is None:
+        return rep_f32
+    h, w = rep_f32.shape[:2]
+    cls_w = cv2.resize(cls_512, (w, h), interpolation=cv2.INTER_NEAREST) if cls_512.shape[:2] != (h, w) else cls_512
+
+    target = np.isin(cls_w, (1, 10, 12, 13)).astype(np.uint8)
+    if int(target.sum()) < 64:
+        return rep_f32
+
+    # 严格排除牙齿(11)与双眼眉区(2,3,4,5)及其外扩边界，100% 保护眼神光与牙齿
+    protect = np.isin(cls_w, (2, 3, 4, 5, 11)).astype(np.uint8)
+    prot_px = max(3, int(round(w * 0.010)) | 1)
+    protect_dil = cv2.dilate(protect, fc._ellipse_kernel(prot_px))
+    allow = ((target > 0) & (protect_dil == 0)).astype(np.float32)
+    allow = cv2.GaussianBlur(allow, (0, 0), max(1.0, float(w) / 384.0))
+
+    # 通用 2D 形态学开运算
+    k_sz = max(7, min(17, int(round(w * 0.015)) | 1))
+    rep_open = cv2.morphologyEx(rep_f32, cv2.MORPH_OPEN, fc._ellipse_kernel(k_sz))
+
+    # 定向横向 1D 开运算（hk ~ 3.2% 宽：33px@1024，可铲平较粗竖直拉丝而完整保留横向唇峰自然唇釉高光）
+    hk = max(13, min(37, int(round(w * 0.032)) | 1))
+    h_ker = cv2.getStructuringElement(cv2.MORPH_RECT, (hk, 1))
+    y_rep = 0.299 * rep_f32[..., 0] + 0.587 * rep_f32[..., 1] + 0.114 * rep_f32[..., 2]
+
+    # 精确锁定鼻小柱下缘到上唇峰之间的人中内侧走廊（避开左右外侧鼻孔，防止横向开运算把黑鼻孔阴影抹到鼻底）
+    nose_m = (cls_w == 10).astype(np.uint8)
+    ulip_m = (cls_w == 12).astype(np.uint8)
+    philtrum_mask = np.zeros((h, w), dtype=np.float32)
+    rep_for_hopen = rep_f32
+    if int(nose_m.sum()) >= 32 and int(ulip_m.sum()) >= 32:
+        yn, xn = np.where(nose_m > 0)
+        yu, _ = np.where(ulip_m > 0)
+        y_nmax = int(yn.max())
+        y_utop, y_ubot = int(yu.min()), int(yu.max())
+        x_mid = 0.5 * float(xn.min() + xn.max())
+        x_half = max(10.0, 0.32 * float(xn.max() - xn.min()))
+        py0 = max(0, y_nmax - max(4, int(round(h * 0.016))))
+        py1 = min(h, max(y_utop + 6, y_ubot - 2))
+        px0 = max(0, int(round(x_mid - x_half)))
+        px1 = min(w, int(round(x_mid + x_half)))
+        if py1 > py0 + 4 and px1 > px0 + 4:
+            # 取人中纯皮肤中位数作为暗鼻孔屏蔽垫底色，防止暗鼻孔被 1D 开运算横向拖出黑带
+            sub_skin = (cls_w[y_nmax : max(y_nmax + 4, y_utop), px0:px1] == 1) & (
+                y_rep[y_nmax : max(y_nmax + 4, y_utop), px0:px1] > 0.25
+            )
+            if int(sub_skin.sum()) >= 16:
+                phil_med_rgb = np.median(rep_f32[y_nmax : max(y_nmax + 4, y_utop), px0:px1][sub_skin], axis=0).astype(np.float32)
+            else:
+                face_skin = (cls_w == 1) & (y_rep > 0.25)
+                phil_med_rgb = (
+                    np.median(rep_f32[face_skin], axis=0).astype(np.float32)
+                    if int(face_skin.sum()) >= 16
+                    else np.array([0.55, 0.48, 0.44], dtype=np.float32)
+                )
+            phil_med_y = float(0.299 * phil_med_rgb[0] + 0.587 * phil_med_rgb[1] + 0.114 * phil_med_rgb[2])
+            dark_hole = (y_rep < max(0.26, 0.72 * phil_med_y)).astype(np.uint8)
+            if int(dark_hole.sum()) > 0:
+                dk_k = max(5, int(round(w * 0.012)) | 1)
+                dark_dil = cv2.dilate(dark_hole, fc._ellipse_kernel(dk_k))
+                w_dark = cv2.GaussianBlur(dark_dil.astype(np.float32), (0, 0), max(1.5, float(w) / 384.0))[..., None]
+                rep_for_hopen = rep_f32 * (1.0 - w_dark) + np.maximum(rep_f32, phil_med_rgb.reshape(1, 1, 3)) * w_dark
+
+            p_box = np.zeros((h, w), dtype=np.float32)
+            p_box[py0:py1, px0:px1] = 1.0
+            p_box = cv2.GaussianBlur(p_box, (0, 0), max(3.5, float(w) / 96.0))
+            p_allow = (((cls_w == 1) | (cls_w == 10) | (cls_w == 12)) & (protect_dil == 0)).astype(np.float32)
+            philtrum_mask = np.clip(p_box * 1.15, 0.0, 1.0) * cv2.GaussianBlur(p_allow, (0, 0), max(1.0, float(w) / 384.0))
+
+    rep_hopen = cv2.morphologyEx(rep_for_hopen, cv2.MORPH_OPEN, h_ker)
+
+    y_open = 0.299 * rep_open[..., 0] + 0.587 * rep_open[..., 1] + 0.114 * rep_open[..., 2]
+    y_hopen = 0.299 * rep_hopen[..., 0] + 0.587 * rep_hopen[..., 1] + 0.114 * rep_hopen[..., 2]
+
+    orig_lit = np.clip(orig_f32 - dlow_work, 0.0, 1.0) if dlow_work is not None else orig_f32
+    y_orig = 0.299 * orig_lit[..., 0] + 0.587 * orig_lit[..., 1] + 0.114 * orig_lit[..., 2]
+    y_orig_tol = cv2.dilate(y_orig, fc._ellipse_kernel(max(3, (k_sz // 2) | 1)))
+
+    # 通道 A：通用突变亮丝（vs 原图）
+    w_gen = np.clip((y_rep - y_open - 0.045) / 0.055, 0.0, 1.0) * np.clip((y_rep - y_orig_tol - 0.050) / 0.065, 0.0, 1.0) * allow
+    # 通道 B：人中竖向丝条专项消除（哪怕淡丝也压回两侧正常肤色/唇色）
+    w_phil = np.clip((y_rep - y_hopen - 0.012) / 0.024, 0.0, 1.0) * philtrum_mask
+
+    w_gen = np.clip(w_gen, 0.0, 0.94)[..., None]
+    w_phil = np.clip(w_phil, 0.0, 0.96)[..., None]
+    out = rep_f32 * (1.0 - w_gen) + rep_open * w_gen
+    out = out * (1.0 - w_phil) + rep_hopen * w_phil
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _enhance_semantic_skin_details(
+    rep_aligned_u8: np.ndarray,
+    orig_u8: np.ndarray,
+    dat_u8: Optional[np.ndarray],
+    cls_512: Optional[np.ndarray],
+    ref_detail_512: Optional[np.ndarray],
+    dlow_64: Optional[np.ndarray],
+    work_sz: int,
+    orig_face_px: float,
+    cell_a: int,
+    expand_factor: float = 1.6,
+) -> np.ndarray:
+    """
+    自适应分频语义真肤质精修：
+    1) 自动测量当前帧皮肤平滑度（越磨皮增强越大，已清晰自动减力）；
+    2) 按人脸像素大小自动分配细毛孔/真皮肌理 vs 眉眼轮廓锐度；
+    3) 融合 FaceUpDAT 五官高频 + 2K 参考人脸微浮雕 + 物理锁定标准坐标的真皮毛孔立体凹凸 + 牙齿去黄校正 + 原片高分辨率真肌理回补。
+    """
+    def _to_work_f32(u8_im: np.ndarray) -> np.ndarray:
+        if u8_im.shape[0] == work_sz and u8_im.shape[1] == work_sz:
+            return u8_im.astype(np.float32) / 255.0
+        interp = cv2.INTER_AREA if u8_im.shape[0] > work_sz else cv2.INTER_LANCZOS4
+        return cv2.resize(u8_im, (work_sz, work_sz), interpolation=interp).astype(np.float32) / 255.0
+
+    base_f = _to_work_f32(rep_aligned_u8)
+    orig_f = _to_work_f32(orig_u8)
+    y_base = (0.299 * base_f[..., 0] + 0.587 * base_f[..., 1] + 0.114 * base_f[..., 2]).astype(np.float32)
+
+    if cls_512 is not None:
+        cls_w = cv2.resize(cls_512, (work_sz, work_sz), interpolation=cv2.INTER_NEAREST) if cls_512.shape[:2] != (work_sz, work_sz) else cls_512
+    else:
+        cls_w = None
+
+    # 1. 自动测定输入皮肤高频缺损度 (0.18~1.0)
+    sc = float(work_sz) / 512.0
+    hp_in = y_base - cv2.GaussianBlur(y_base, (0, 0), 1.6 * sc)
+    if cls_w is not None and int(np.sum((cls_w == 1) | (cls_w == 10))) >= 200:
+        sigma_in = float(np.std(hp_in[(cls_w == 1) | (cls_w == 10)]))
+    else:
+        c0, c1 = work_sz // 4, (work_sz * 3) // 4
+        sigma_in = float(np.std(hp_in[c0:c1, c0:c1]))
+    w_deficit = float(np.clip((0.025 - sigma_in) / 0.017, 0.20, 1.0))
+
+    # 2. 按镜头远近自适应调节：近景/特写重真毛孔立体肌理，远景重眉眼鼻唇轮廓锐度
+    w_closeup = float(np.clip((orig_face_px - 105.0) / 200.0, 0.0, 1.0))
+    w_closeup = w_closeup * w_closeup * (3.0 - 2.0 * w_closeup)
+    w_distant_boost = 1.0 + 0.25 * (1.0 - w_closeup)
+
+    # 3. 物理受光调制：死暗影与过曝极高光少加毛孔，中间调及明暗交界最细腻立体
+    w_light = np.clip(4.0 * y_base * (1.0 - y_base) - 0.05, 0.15, 1.0)[..., None]
+
+    # 4. 计算 FaceUpDAT 三频段增强残差
+    delta = np.zeros_like(base_f, dtype=np.float32)
+    s1 = 1.6 * sc
+    s2 = 4.6 * sc
+
+    if dat_u8 is not None:
+        dat_f = _to_work_f32(dat_u8)
+        dat_b1 = cv2.GaussianBlur(dat_f, (0, 0), s1)
+        dat_b2 = cv2.GaussianBlur(dat_b1, (0, 0), s2)
+        base_b1 = cv2.GaussianBlur(base_f, (0, 0), s1)
+        base_b2 = cv2.GaussianBlur(base_b1, (0, 0), s2)
+        d_fine = (dat_f - dat_b1) - 0.55 * (base_f - base_b1)
+        d_mid = (dat_b1 - dat_b2) - 0.65 * (base_b1 - base_b2)
+        df_y = (0.299 * d_fine[..., 0] + 0.587 * d_fine[..., 1] + 0.114 * d_fine[..., 2])[..., None]
+        dm_y = (0.299 * d_mid[..., 0] + 0.587 * d_mid[..., 1] + 0.114 * d_mid[..., 2])[..., None]
+        d_fine = 0.65 * df_y + 0.35 * d_fine
+        d_mid = 0.60 * dm_y + 0.40 * d_mid
+    else:
+        d_fine = np.zeros_like(base_f, dtype=np.float32)
+        d_mid = np.zeros_like(base_f, dtype=np.float32)
+
+    # 5. 参考人脸 2K 真毛孔 + 物理标准坐标解剖真皮微浮雕协同融合（单次受光调制，不再三重折损！）
+    pore_relief_y = np.zeros((work_sz, work_sz, 1), dtype=np.float32)
+    ref_strength = 0.0
+    if ref_detail_512 is not None and w_closeup > 0.04:
+        ref_f = ref_detail_512.astype(np.float32)
+        if ref_f.shape[:2] != (work_sz, work_sz):
+            ref_f = cv2.resize(ref_f, (work_sz, work_sz), interpolation=cv2.INTER_CUBIC)
+        # 按参考图实际包含的皮肤高频纹理能量自适应分配：平滑参考图少取，高清纹理参考图多取
+        ref_energy = float(np.std(ref_f))
+        ref_strength = float(np.clip(ref_energy / 0.020, 0.25, 1.0)) * 0.85 * w_deficit * w_closeup
+        pore_relief_y += (ref_f * ref_strength)[..., None]
+
+    if w_closeup > 0.05:
+        can_rel = _build_canonical_skin_relief(work_sz, expand_factor=expand_factor)
+        # 若参考图已提供充足高清细节则互补，否则补足真人毛孔与真皮微凹凸
+        can_gain = (0.75 + 0.45 * (1.0 - min(1.0, ref_strength))) * w_deficit * w_closeup
+        pore_relief_y += (can_rel * can_gain)[..., None]
+
+    pore_delta = pore_relief_y * np.maximum(base_f, 0.12)
+
+    # 6. 特写高像素原片干净皮肤细节回补（当原片人脸大过采样格子时，救回 H3 压缩损失的真实毛孔）
+    orig_hf_rescue = np.zeros_like(base_f, dtype=np.float32)
+    if orig_face_px > float(cell_a) * 1.15:
+        y_orig = (0.299 * orig_f[..., 0] + 0.587 * orig_f[..., 1] + 0.114 * orig_f[..., 2]).astype(np.float32)
+        orig_lp = cv2.GaussianBlur(y_orig, (0, 0), 3.6 * sc)
+        base_lp = cv2.GaussianBlur(y_base, (0, 0), 3.6 * sc)
+        struct_sim = np.exp(-((orig_lp - base_lp) / 0.085) ** 2)
+        orig_hp = (y_orig - cv2.GaussianBlur(y_orig, (0, 0), 1.8 * sc)) - (y_base - cv2.GaussianBlur(y_base, (0, 0), 1.8 * sc))
+        orig_hf_rescue = (np.clip(orig_hp, -0.05, 0.05) * struct_sim * 0.45)[..., None]
+
+    # 7. BiSeNet 19 类语义分器官精细注入
+    if cls_w is not None:
+        skin_m = np.isin(cls_w, (1, 10)).astype(np.float32)
+        erode_k = max(3, int(round(3.0 * sc)) | 1)
+        skin_inner = cv2.GaussianBlur(cv2.erode(skin_m, fc._ellipse_kernel(erode_k)), (0, 0), 1.5 * sc)[..., None]
+        eye_m = cv2.GaussianBlur(np.isin(cls_w, (2, 3, 4, 5)).astype(np.float32), (0, 0), 1.0 * sc)[..., None]
+        lip_m = cv2.GaussianBlur(np.isin(cls_w, (12, 13)).astype(np.float32), (0, 0), 1.0 * sc)[..., None]
+        tooth_m = np.isin(cls_w, (11,)).astype(np.float32)[..., None]
+
+        # 皮肤：FaceUpDAT 真高频 + 参考/解剖真毛孔凹凸 + 原片高像素回补
+        w_sk = (0.65 + 0.35 * w_deficit) * skin_inner * w_light
+        delta += w_sk * (0.95 * d_fine + 0.70 * d_mid + pore_delta + orig_hf_rescue)
+
+        # 眉眼睫毛瞳孔：干净锐利，绝不叠毛孔浮雕
+        delta += eye_m * ((1.10 * w_distant_boost) * d_fine + (0.80 * w_distant_boost) * d_mid)
+
+        # 上下唇：保留竖向唇纹质感，同时非对称限幅彻底封杀唇周暗黑振铃
+        lip_raw = 0.80 * d_fine + 0.60 * d_mid + 0.35 * pore_delta * w_light
+        delta += lip_m * np.clip(lip_raw, -0.040, 0.055)
+
+        # 牙齿去塑料黄气校正：适度减黄降饱和使牙釉质自然润亮
+        if float(tooth_m.max()) > 0.1:
+            ivory = np.stack([y_base * 1.01, y_base * 1.00, y_base * 0.97], axis=-1)
+            tooth_bright = np.clip((y_base - 0.30) / 0.18, 0.0, 1.0)[..., None]
+            tooth_corr = (ivory - base_f) * (0.26 * tooth_bright * tooth_m)
+            delta += tooth_corr + tooth_m * np.clip(0.50 * d_fine, -0.035, 0.045)
+    else:
+        delta = (0.60 + 0.40 * w_deficit) * w_light * (0.90 * d_fine + 0.65 * d_mid + pore_delta)
+
+    enhanced = np.clip(base_f + delta, 0.0, 1.0).astype(np.float32)
+
+    # 8. 瞬态亮丝幻觉去刺（专杀第55帧类鼻孔到上唇亮白拉丝异物，不伤牙齿与眼神光）
+    dlow_work = cv2.resize(dlow_64, (work_sz, work_sz), interpolation=cv2.INTER_LINEAR) if dlow_64 is not None else None
+    enhanced = _despike_hallucinated_filaments(enhanced, orig_f, dlow_work, cls_512)
+    return np.clip(enhanced * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
 def _smooth_float_seq_temporal(
@@ -822,6 +1278,7 @@ def seamless_face_pasteback(
     detector_override: Any = None,
     temporal_smooth_win: int = 7,
     match_grain: float = 0.30,
+    skin_detail_mode: str = "自动自适应（推荐）",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """精准人脸无痕贴回流水线：拆宫格 → 5点+光流时序稳定锁正 → 先空间羽化再时间高斯锁边 → 时序光影对齐 → 逆仿射多频融合+微颗粒匹配。"""
     t0 = time.time()
@@ -830,6 +1287,8 @@ def seamless_face_pasteback(
     eff_win = max(1, int(temporal_smooth_win))
     eff_color_w = 0.0 if color_align == "关闭" else float(max(0.0, min(1.0, color_strength)))
     eff_blend_w = float(max(0.0, min(1.0, blend_strength)))
+    # 1080p/2K 高清成片对远景小脸减半额外柔化，保住高清远景五官锐度
+    dist_sharp_eff = float(sharpness_match) * (0.50 if max(img_w, img_h) >= 1600 else 1.0)
 
     if not isinstance(face_data, dict) or not face_data.get("has_face"):
         _LOG.info("[H3 主体还原·人脸模式] 空镜头数据包（未检测到人脸），零拷贝原样透传原视频。")
@@ -999,7 +1458,67 @@ def seamless_face_pasteback(
         finally:
             fc.release_ort_session(det_sess)
 
-    # ── 第 1B 遍：BiSeNet 局部人脸语义遮罩（与 SCRFD 分时加载，峰值显存不叠加）──
+    # ── 第 1C 遍：全自适应真人肤质超分与对齐空间3帧纹理锁定（与 SCRFD/BiSeNet 严格分时加载，显存零叠加）──
+    enable_skin_refine = (str(skin_detail_mode or "自动自适应（推荐）") != "关闭") and not is_synthetic_parser_only
+    ref_detail_512 = face_data.get("ref_detail_512") if isinstance(face_data, dict) else None
+    slot_work_sizes: List[int] = []
+    slot_dat_u8: List[Dict[int, np.ndarray]] = [{} for _ in slots]
+    slot_enhanced_u8: List[Dict[int, np.ndarray]] = [{} for _ in slots]
+    used_upscaler_name = ""
+
+    for s_idx, sr in enumerate(slots):
+        cell_a = int(sr["cell_size"])
+        fm = sr["frames"]
+        max_box_px = max((float(fm[t]["face_px"]) * expand_factor for t in fm if 0 <= t < n), default=float(cell_a))
+        w_sz = 1024 if (cell_a >= 768 or max_box_px > 560.0) else 512
+        slot_work_sizes.append(w_sz)
+
+    if enable_skin_refine:
+        up_dev = original_video.device if original_video.device.type == "cuda" else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+        upscaler, used_upscaler_name = _load_auto_face_upscaler(up_dev)
+        if upscaler is not None:
+            try:
+                for s_idx, sr in enumerate(slots):
+                    x0_a, y0_a, cell_a = int(sr["x0"]), int(sr["y0"]), int(sr["cell_size"])
+                    w_sz = slot_work_sizes[s_idx]
+                    cx0 = int(round(x0_a * sx))
+                    cy0 = int(round(y0_a * sy))
+                    cx1 = min(rep_w, max(cx0 + 1, int(round((x0_a + cell_a) * sx))))
+                    cy1 = min(rep_h, max(cy0 + 1, int(round((y0_a + cell_a) * sy))))
+                    fm = sr["frames"]
+                    active_f = [t for t in sorted(fm.keys()) if 0 <= t < n]
+                    by_track_up: Dict[int, List[int]] = {}
+                    for t in active_f:
+                        by_track_up.setdefault(int(fm[t].get("track_id", 0)), []).append(t)
+
+                    for _tid, t_list in by_track_up.items():
+                        aligned_seq: List[np.ndarray] = []
+                        for t in t_list:
+                            rep_cell_u8 = fc.tensor_frame_to_u8(repaired_video[t, cy0:cy1, cx0:cx1, :3])
+                            rep_u8 = (
+                                cv2.resize(rep_cell_u8, (cell_a, cell_a), interpolation=cv2.INTER_AREA)
+                                if (rep_cell_u8.shape[0] != cell_a or rep_cell_u8.shape[1] != cell_a)
+                                else rep_cell_u8
+                            )
+                            dx_s, dy_s, sc_s, ang_s = slot_aligns[s_idx].get(t, (0.0, 0.0, 1.0, 0.0))
+                            if shift_lock and (abs(dx_s) >= 0.15 or abs(dy_s) >= 0.15 or abs(sc_s - 1.0) >= 0.005 or abs(ang_s) >= 0.005):
+                                M_al = fc.compose_align_matrix(dx_s, dy_s, sc_s, ang_s, cell_a, cell_a)
+                                rep_al = cv2.warpAffine(rep_u8, M_al, (cell_a, cell_a), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+                            else:
+                                rep_al = rep_u8
+                            aligned_seq.append(rep_al)
+                        dat_outs = _run_face_upscaler_aligned_seq(upscaler, aligned_seq, work_sz=w_sz, device=up_dev)
+                        for idx_l, t in enumerate(t_list):
+                            slot_dat_u8[s_idx][t] = dat_outs[idx_l]
+            finally:
+                try:
+                    del upscaler
+                except Exception:
+                    pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+    # ── 第 1B 遍：BiSeNet 局部人脸语义遮罩 + 纯肤色归一化闭环锁光（与 SCRFD/Upscaler 分时加载）──
     parser_sess = None
     parser = parser_override
     used_bisenet = False
@@ -1025,6 +1544,7 @@ def seamless_face_pasteback(
 
     slot_masks: List[Dict[int, np.ndarray]] = []
     slot_color_deltas: List[Dict[int, np.ndarray]] = []
+    slot_color_weights: List[Dict[int, float]] = []
     slot_wphoto: List[Dict[int, np.ndarray]] = []
     anat_256_cache: Optional[np.ndarray] = None
 
@@ -1032,6 +1552,7 @@ def seamless_face_pasteback(
         feather_256 = max(2.0, min(42.0, (256.0 / max(expand_factor, 1.0)) * float(face_feather_ratio)))
         for s_idx, sr in enumerate(slots):
             x0_a, y0_a, cell_a = int(sr["x0"]), int(sr["y0"]), int(sr["cell_size"])
+            w_sz = slot_work_sizes[s_idx]
             cx0 = int(round(x0_a * sx))
             cy0 = int(round(y0_a * sy))
             cx1 = min(rep_w, max(cx0 + 1, int(round((x0_a + cell_a) * sx))))
@@ -1047,6 +1568,7 @@ def seamless_face_pasteback(
 
             masks_map: Dict[int, np.ndarray] = {}
             color_map: Dict[int, np.ndarray] = {}
+            cweight_map: Dict[int, float] = {}
             wphoto_map: Dict[int, np.ndarray] = {}
 
             for _tid, t_list in by_track.items():
@@ -1076,8 +1598,15 @@ def seamless_face_pasteback(
 
                 outer_seq: List[np.ndarray] = []
                 occ_seq: List[np.ndarray] = []
-                delta64_seq: List[np.ndarray] = []
+                oskin_low64_seq: List[np.ndarray] = []
+                rskin_low64_seq: List[np.ndarray] = []
+                oskin_mean_y: List[float] = []
+                rskin_mean_y: List[float] = []
                 lfdiff64_seq: List[np.ndarray] = []
+                organ64_seq: List[np.ndarray] = []
+                cls_rep_seq: List[Optional[np.ndarray]] = []
+                rep_al_seq: List[np.ndarray] = []
+                orig_seq: List[np.ndarray] = []
 
                 for t in t_list:
                     rep_cell_u8 = fc.tensor_frame_to_u8(repaired_video[t, cy0:cy1, cx0:cx1, :3])
@@ -1103,10 +1632,14 @@ def seamless_face_pasteback(
                         flags=cv2.INTER_LINEAR,
                         borderMode=cv2.BORDER_REPLICATE,
                     )
+                    rep_al_seq.append(rep_aligned)
+                    orig_seq.append(orig_u8)
 
                     kps_c = fm[t].get("kps_crop")
+                    cls_rep_512: Optional[np.ndarray] = None
+                    cls_orig_512: Optional[np.ndarray] = None
                     if parser is not None:
-                        m_f = fc.build_bisenet_face_mask(
+                        m_f, cls_rep_512, cls_orig_512 = fc.build_bisenet_face_mask(
                             parser=parser,
                             orig_crop_u8=orig_u8,
                             repaired_crop_u8=rep_aligned,
@@ -1114,6 +1647,7 @@ def seamless_face_pasteback(
                             orig_face_px=float(fm[t]["face_px"]),
                             expand_factor=expand_factor,
                             kps_crop=kps_c,
+                            return_classes=True,
                         )
                         m_256_f = cv2.resize(m_f, (256, 256), interpolation=cv2.INTER_AREA) if m_f.shape[:2] != (256, 256) else m_f
                     else:
@@ -1128,25 +1662,52 @@ def seamless_face_pasteback(
                                     256, expand_factor, include_hair=(face_mask_mode == "脸部+头发")
                                 )
                             m_256_f = anat_256_cache
+                    cls_rep_seq.append(cls_rep_512)
 
-                    a_outer, occ_keep = _feather_outer_and_occ_256(m_256_f, feather_256)
+                    a_outer, occ_keep = _feather_outer_and_occ_256(m_256_f, feather_256, expand_factor=expand_factor)
                     outer_seq.append(a_outer)
                     occ_seq.append(occ_keep)
 
-                    # 在对齐 64×64 网格同步构建光影差场与中尺度光度防鬼影图，随后统一做时序稳定
+                    # 纯肤色归一化闭环光影场：彻底隔绝口腔黑腔与黑发，消除第12帧下唇发黑与第17->18/52->53帧光线跳变
                     o64 = cv2.resize(orig_u8, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
                     r64 = cv2.resize(rep_aligned, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-                    o_low = cv2.GaussianBlur(o64, (0, 0), 4.5)
-                    r_low = cv2.GaussianBlur(r64, (0, 0), 4.5)
-                    d_low = np.clip(o_low - r_low, -0.22, 0.22).astype(np.float32)
-                    delta64_seq.append(d_low)
-
-                    r_lit64 = np.clip(r64 + d_low * eff_color_w, 0.0, 1.0)
                     y_o64 = 0.299 * o64[..., 0] + 0.587 * o64[..., 1] + 0.114 * o64[..., 2]
+                    y_r64 = 0.299 * r64[..., 0] + 0.587 * r64[..., 1] + 0.114 * r64[..., 2]
+
+                    if cls_rep_512 is not None:
+                        cls_r64 = cv2.resize(cls_rep_512, (64, 64), interpolation=cv2.INTER_NEAREST)
+                        w_skin64 = np.where((cls_r64 == 1) | (cls_r64 == 10), 1.0, np.where(np.isin(cls_r64, (7, 8, 14)), 0.30, 0.0)).astype(np.float32)
+                        if cls_orig_512 is not None:
+                            cls_o64 = cv2.resize(cls_orig_512, (64, 64), interpolation=cv2.INTER_NEAREST)
+                            # 若原图对应像素是口腔(11)/衣物(16)/头发(17)/帽子(18)/背景(0)，剔除采样防暗腔污染
+                            bad_o = np.isin(cls_o64, (0, 11, 16, 17, 18))
+                            w_skin64 = np.where(bad_o, 0.0, w_skin64)
+                        # 暗腔与爆白高光硬屏蔽
+                        w_skin64 *= ((y_o64 > 0.14) & (y_o64 < 0.92) & (y_r64 > 0.14) & (y_r64 < 0.92)).astype(np.float32)
+                        if float(w_skin64.sum()) < 6.0:
+                            w_skin64 = ((y_o64 > 0.18) & (y_r64 > 0.18) & (cv2.resize(m_256_f, (64, 64), interpolation=cv2.INTER_AREA) > 0.4)).astype(np.float32)
+                        # 五官核心保护罩：豁免嘴唇/口腔/双眼被 w_photo 挖洞导致黑口腔透底
+                        org_512 = np.isin(cls_rep_512, (2, 3, 4, 5, 10, 11, 12, 13)).astype(np.float32)
+                        org_64 = cv2.GaussianBlur(cv2.resize(org_512, (64, 64), interpolation=cv2.INTER_AREA), (0, 0), 1.0)
+                        organ64_seq.append(np.clip(org_64 * 1.15, 0.0, 0.96).astype(np.float32))
+                    else:
+                        w_skin64 = ((y_o64 > 0.16) & (y_r64 > 0.16) & (cv2.resize(m_256_f, (64, 64), interpolation=cv2.INTER_AREA) > 0.4)).astype(np.float32)
+                        organ64_seq.append(np.zeros((64, 64), dtype=np.float32))
+
+                    o_low = _normalized_blur_64(o64, w_skin64, sigma=4.5)
+                    r_low = _normalized_blur_64(r64, w_skin64, sigma=4.5)
+                    oskin_low64_seq.append(o_low)
+                    rskin_low64_seq.append(r_low)
+                    skin_b = w_skin64 > 0.3
+                    oskin_mean_y.append(float(y_o64[skin_b].mean()) if int(skin_b.sum()) >= 4 else float(y_o64.mean()))
+                    rskin_mean_y.append(float(y_r64[skin_b].mean()) if int(skin_b.sum()) >= 4 else float(y_r64.mean()))
+
+                    d_instant = np.clip(o_low - r_low, -0.22, 0.22)
+                    r_lit64 = np.clip(r64 + d_instant * eff_color_w, 0.0, 1.0)
                     r_mix64 = 0.5 * (r64 + r_lit64)
-                    y_r64 = 0.299 * r_mix64[..., 0] + 0.587 * r_mix64[..., 1] + 0.114 * r_mix64[..., 2]
+                    y_r_mix64 = 0.299 * r_mix64[..., 0] + 0.587 * r_mix64[..., 1] + 0.114 * r_mix64[..., 2]
                     y_o_lf = cv2.GaussianBlur(y_o64, (0, 0), 1.4)
-                    y_r_lf = cv2.GaussianBlur(y_r64, (0, 0), 1.4)
+                    y_r_lf = cv2.GaussianBlur(y_r_mix64, (0, 0), 1.4)
                     lfdiff64_seq.append(np.abs(y_o_lf - y_r_lf).astype(np.float32))
 
                 sm_outer = _smooth_float_seq_temporal(
@@ -1156,8 +1717,9 @@ def seamless_face_pasteback(
                 sm_occ = _smooth_float_seq_temporal(
                     occ_seq, t_list, window=occ_win, sigma=0.9, clamp_low_thresh=0.35
                 )
-                sm_dlow = _smooth_float_seq_temporal(
-                    delta64_seq, t_list, window=max(7, eff_win) if eff_win > 1 else 1, sigma=2.0
+                # 闭环锁光：只对原片平滑光照场做时序平滑，补偿量瞬时追踪 rep_skin 彻底抵消上游批次闪光！
+                sm_oskin = _smooth_float_seq_temporal(
+                    oskin_low64_seq, t_list, window=max(7, eff_win) if eff_win > 1 else 1, sigma=2.0
                 )
                 sm_lf = _smooth_float_seq_temporal(
                     lfdiff64_seq, t_list, window=occ_win, sigma=0.9
@@ -1166,15 +1728,45 @@ def seamless_face_pasteback(
                 for idx_l, t in enumerate(t_list):
                     final_a = np.clip(sm_outer[idx_l] * sm_occ[idx_l], 0.0, 1.0)
                     masks_map[t] = np.clip(final_a * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-                    color_map[t] = sm_dlow[idx_l]
+                    d_closed = np.clip(sm_oskin[idx_l] - rskin_low64_seq[idx_l], -0.24, 0.24).astype(np.float32)
+                    color_map[t] = d_closed
+
+                    # 自适应锁光强度：若检测到上游重绘存在大于原片的批次突变阶跃，自动推满至 1.0 锁死光影
+                    cw_t = eff_color_w
+                    if idx_l > 0 and eff_color_w > 1e-3:
+                        dr = abs(rskin_mean_y[idx_l] - rskin_mean_y[idx_l - 1])
+                        do = abs(oskin_mean_y[idx_l] - oskin_mean_y[idx_l - 1])
+                        if dr > do + 0.006:
+                            boost = min(1.0, (dr - do - 0.006) / 0.012)
+                            cw_t = eff_color_w + (1.0 - eff_color_w) * boost
+                    cweight_map[t] = float(cw_t)
+
                     raw_lf = lfdiff64_seq[idx_l]
                     eff_lf = np.where(raw_lf > 0.30, np.maximum(sm_lf[idx_l], raw_lf), sm_lf[idx_l])
                     u_ph = np.clip((0.28 - eff_lf) / 0.11, 0.0, 1.0)
                     w_ph = (u_ph * u_ph * (3.0 - 2.0 * u_ph)).astype(np.float32)
+                    # 五官核心区豁免，绝不因开口/闭口微动在唇内挖出黑腔洞
+                    w_ph = np.maximum(w_ph, organ64_seq[idx_l])
                     wphoto_map[t] = np.clip(w_ph * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+
+                    if enable_skin_refine and not is_synthetic_parser_only:
+                        dat_u8_t = slot_dat_u8[s_idx].pop(t, None)
+                        slot_enhanced_u8[s_idx][t] = _enhance_semantic_skin_details(
+                            rep_aligned_u8=rep_al_seq[idx_l],
+                            orig_u8=orig_seq[idx_l],
+                            dat_u8=dat_u8_t,
+                            cls_512=cls_rep_seq[idx_l],
+                            ref_detail_512=ref_detail_512,
+                            dlow_64=d_closed * float(cw_t),
+                            work_sz=w_sz,
+                            orig_face_px=float(fm[t]["face_px"]),
+                            cell_a=cell_a,
+                            expand_factor=expand_factor,
+                        )
 
             slot_masks.append(masks_map)
             slot_color_deltas.append(color_map)
+            slot_color_weights.append(cweight_map)
             slot_wphoto.append(wphoto_map)
     finally:
         fc.release_ort_session(parser_sess)
@@ -1217,16 +1809,29 @@ def seamless_face_pasteback(
             if rw < 4 or rh < 4:
                 continue
 
-            # 取出修复后的高清人脸格并施加 5 点相似变换二次对齐（缩放/旋转/亚像素位移锁正）
-            rep_cell_f = _frame_to_f32_np(repaired_video[t, cy0:cy1, cx0:cx1, :3])
-            dx_s, dy_s, sc_s, ang_s = slot_aligns[s_idx].get(t, (0.0, 0.0, 1.0, 0.0))
-            if shift_lock and (abs(dx_s) >= 0.15 or abs(dy_s) >= 0.15 or abs(sc_s - 1.0) >= 0.005 or abs(ang_s) >= 0.005):
-                M_al = fc.compose_align_matrix(
-                    dx_s * (cw / float(cell_a)), dy_s * (ch / float(cell_a)), sc_s, ang_s, cw, ch
-                )
-                rep_cell_f = cv2.warpAffine(
-                    rep_cell_f, M_al, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
-                )
+            # 若已完成自适应分频精修，直接取已对齐增强的帧（否则按原逻辑取解码帧并做5点对齐）
+            enh_u8 = slot_enhanced_u8[s_idx].pop(t, None)
+            if enh_u8 is not None:
+                rep_cell_f = enh_u8.astype(np.float32) / 255.0
+                cw, ch = int(rep_cell_f.shape[1]), int(rep_cell_f.shape[0])
+            else:
+                rep_cell_f = _frame_to_f32_np(repaired_video[t, cy0:cy1, cx0:cx1, :3])
+                dx_s, dy_s, sc_s, ang_s = slot_aligns[s_idx].get(t, (0.0, 0.0, 1.0, 0.0))
+                if shift_lock and (abs(dx_s) >= 0.15 or abs(dy_s) >= 0.15 or abs(sc_s - 1.0) >= 0.005 or abs(ang_s) >= 0.005):
+                    M_al = fc.compose_align_matrix(
+                        dx_s * (cw / float(cell_a)), dy_s * (ch / float(cell_a)), sc_s, ang_s, cw, ch
+                    )
+                    rep_cell_f = cv2.warpAffine(
+                        rep_cell_f, M_al, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+                    )
+
+            # 远景抗混叠保锐贴回：当源特写远大于原片目标脸框时，先 INTER_AREA 面积积分下采样再 LANCZOS4 贴回
+            dst_cell_px = max(64, int(round(face_px * expand_factor)))
+            if min(cw, ch) > dst_cell_px * 1.65:
+                pre_sz = max(64, int(round(dst_cell_px * 1.50)))
+                if pre_sz < min(cw, ch):
+                    rep_cell_f = cv2.resize(rep_cell_f, (pre_sz, pre_sz), interpolation=cv2.INTER_AREA)
+                    cw, ch = pre_sz, pre_sz
 
             # 逆仿射矩阵适配当前（可能已超分）的 cell 尺寸并平移到 ROI 局部坐标
             M_roi_img = M_inv.copy().astype(np.float32)
@@ -1247,8 +1852,9 @@ def seamless_face_pasteback(
             M_roi_64[0, 2] -= float(rx0)
             M_roi_64[1, 2] -= float(ry0)
 
+            warp_flag = cv2.INTER_LANCZOS4 if face_px < 180.0 else cv2.INTER_CUBIC
             warped_rep_np = cv2.warpAffine(
-                rep_cell_f, M_roi_img, (rw, rh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+                rep_cell_f, M_roi_img, (rw, rh), flags=warp_flag, borderMode=cv2.BORDER_REPLICATE
             )
             m_256_f = slot_masks[s_idx][t].astype(np.float32) / 255.0
             warped_m_np = cv2.warpAffine(
@@ -1270,35 +1876,38 @@ def seamless_face_pasteback(
             if float(alpha.max().item()) <= 1e-4:
                 continue
 
-            # 时序平滑后的皮肤邻域低频光影与色温对齐（彻底消除逐帧肤色亮度呼吸感）
-            if eff_color_w > 1e-3:
+            # 时序平滑后的纯皮肤闭环光影与色温对齐（消除逐帧肤色闪烁与上游批次跳光）
+            cw_frame = float(slot_color_weights[s_idx].get(t, eff_color_w))
+            if cw_frame > 1e-3:
                 dlow_np = cv2.warpAffine(
                     slot_color_deltas[s_idx][t], M_roi_64, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
                 )
-                delta_low = torch.from_numpy(np.clip(dlow_np, -0.22, 0.22)).to(device=out.device, dtype=torch.float32)
+                delta_low = torch.from_numpy(np.clip(dlow_np, -0.24, 0.24)).to(device=out.device, dtype=torch.float32)
                 if color_align == "仅暗部黑位":
                     y_rep = _luminance(rep_roi)
                     u_dark = ((0.36 - y_rep) / 0.20).clamp(0.0, 1.0)
                     w_dark = (u_dark * u_dark * (3.0 - 2.0 * u_dark))[..., None]
-                    rep_lit = (rep_roi + delta_low.clamp(0.0, 0.20) * (eff_color_w * w_dark)).clamp(0.0, 1.0)
+                    rep_lit = (rep_roi + delta_low.clamp(0.0, 0.20) * (cw_frame * w_dark)).clamp(0.0, 1.0)
                 else:
-                    rep_lit = (rep_roi + delta_low * eff_color_w).clamp(0.0, 1.0)
+                    rep_lit = (rep_roi + delta_low * cw_frame).clamp(0.0, 1.0)
             else:
                 rep_lit = rep_roi
 
-            # 远景光学锐度匹配（可选）
-            if sharpness_match > 1e-3:
-                rep_lit = _apply_distant_sharpness_match(rep_lit, orig_roi, alpha, face_px, sharpness_match)
+            # 远景光学锐度匹配（高清 1080p/2K 成片已自动减半模糊保留清晰度）
+            if dist_sharp_eff > 1e-3:
+                rep_lit = _apply_distant_sharpness_match(rep_lit, orig_roi, alpha, face_px, dist_sharp_eff)
 
-            # 原片微颗粒匹配（消除人脸过于光滑导致悬浮在原视频表面的“贴片感”）
-            if float(match_grain) > 1e-3:
-                rep_lit = _apply_ring_grain_match(rep_lit, orig_roi, alpha, float(match_grain), seed=1337 + t * 97 + s_idx)
+            # 原片微颗粒匹配（若已启用真实肤质精修且微颗粒<=0.3，适度轻柔化避免冲淡真毛孔质感）
+            eff_grain = float(match_grain) * (0.45 if (enable_skin_refine and used_upscaler_name) else 1.0)
+            if eff_grain > 1e-3:
+                rep_lit = _apply_ring_grain_match(rep_lit, orig_roi, alpha, eff_grain, seed=1337 + t * 97 + s_idx)
 
-            # 3 层拉普拉斯多频融合，遮罩外一像素不动
+            # 按人脸尺寸动态扩展 3~6 层拉普拉斯多频融合，特写大脸过渡丝滑无痕，遮罩外一像素不动
             if multiband_blend:
+                pyr_lvls = max(3, min(6, int(round(math.log2(max(face_px, 48.0) / 24.0)))))
                 clean_w = ((alpha - 0.5) * 2.0).clamp(0.0, 1.0)[..., None]
                 bg_clean = clean_w * rep_lit + (1.0 - clean_w) * orig_roi
-                recon = _laplacian_blend(rep_lit, bg_clean, alpha, levels=3)
+                recon = _laplacian_blend(rep_lit, bg_clean, alpha, levels=pyr_lvls)
                 t_zero = (alpha / 0.04).clamp(0.0, 1.0)[..., None]
                 recon_safe = (orig_roi + (recon.clamp(0.0, 1.0) - orig_roi) * t_zero).clamp(0.0, 1.0)
                 blended = torch.where(alpha[..., None] > 1e-4, recon_safe, orig_roi)
@@ -1313,10 +1922,11 @@ def seamless_face_pasteback(
         out_mask[t] = frame_mask_acc
 
     _LOG.info(
-        "[H3 主体还原·人脸模式] 完成：%d 帧贴回（遮罩=%s/%s，5点锁正=%s，时序平滑=%d帧，颗粒匹配=%.2f，姿态拦截/衰减=%d 帧，多频融合=%s），用时 %.2f 秒",
+        "[H3 主体还原·人脸模式] 完成：%d 帧贴回（遮罩=%s/%s，真肤质=%s，5点锁正=%s，时序平滑=%d帧，颗粒匹配=%.2f，姿态拦截/衰减=%d 帧，多频融合=%s），用时 %.2f 秒",
         n,
         face_mask_mode,
         "BiSeNet" if used_bisenet else "关键点兜底",
+        used_upscaler_name if (enable_skin_refine and used_upscaler_name) else ("程序+参考" if enable_skin_refine else "关闭"),
         "开" if shift_lock else "关",
         eff_win,
         float(match_grain),
@@ -1495,6 +2105,14 @@ class MVExSubjectUncropEnhanced:
                         "tooltip": "（人脸模式）提取原片周围皮肤/颈部的高频微颗粒标准差并按比例融合到修后脸部，消除修脸过于光滑导致的“贴片/塑料感”；设 0 关闭。",
                     },
                 ),
+                "真人肤质精修": (
+                    ["自动自适应（推荐）", "关闭"],
+                    {
+                        "default": "自动自适应（推荐）",
+                        "advanced": True,
+                        "tooltip": "（人脸模式）自动调用本地 FaceUpDAT/人像超分模型与参考人脸做三频段语义真毛孔、睫毛、唇纹与自然牙齿重建，并按每帧清晰度、人脸远近与受光自动调节强度。",
+                    },
+                ),
             },
         }
 
@@ -1530,6 +2148,7 @@ class MVExSubjectUncropEnhanced:
         自动下载解析模型=True,
         遮罩时序平滑窗口=7,
         原片颗粒匹配=0.30,
+        真人肤质精修="自动自适应（推荐）",
     ):
         if 人脸数据包 is not None:
             out, mask = seamless_face_pasteback(
@@ -1548,6 +2167,7 @@ class MVExSubjectUncropEnhanced:
                 parser_model=str(人脸解析模型 or fc.MODEL_AUTO),
                 temporal_smooth_win=int(遮罩时序平滑窗口),
                 match_grain=float(原片颗粒匹配),
+                skin_detail_mode=str(真人肤质精修 or "自动自适应（推荐）"),
             )
             return (out, mask)
 

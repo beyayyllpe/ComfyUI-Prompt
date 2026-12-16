@@ -158,10 +158,10 @@ async function openTargetEditor(localizer, target) {
     if (!model) { result.textContent = "请在节点上获取模型列表并选择一个模型。"; return; }
     void submit({action: "ai", provider: localizerValue(localizer, "服务商"), model,
       proxy: localizerValue(localizer, "代理地址") || "",
-      title: localizerValue(localizer, "翻译节点名称和说明") === true,
-      names: localizerValue(localizer, "翻译端口和参数名") === true,
-      tips: localizerValue(localizer, "翻译悬停提示") === true,
-      options: localizerValue(localizer, "翻译下拉选项") === true,
+      title: true,
+      names: true,
+      tips: true,
+      options: true,
       overwrite: retranslate.checked});
   };
   close.onclick = () => dialog.close();

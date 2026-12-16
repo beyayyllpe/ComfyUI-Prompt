@@ -96,8 +96,8 @@ try:
             key = load_key(provider)
             if not key:
                 raise ValueError(f"没有找到 {provider} 的 API Key")
-            kinds = {k for k in core.ALL_KINDS if body.get(k) is True}
-            translate_options = body.get("options") is True
+            kinds = {k for k in core.ALL_KINDS if body.get(k, True) is True}
+            translate_options = body.get("options", True) is True
             if not kinds and not translate_options:
                 raise ValueError("请至少开启一项翻译内容")
             report = await asyncio.to_thread(
@@ -174,33 +174,9 @@ class NodeLocalizerAI:
                     "default": "仅第三方节点",
                     "tooltip": "内置节点 ComfyUI 官方已有中文，一般不用翻",
                 }),
-                "翻译节点名称和说明": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '节点的显示名称和节点说明',
-                }),
-                "翻译端口和参数名": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '节点上的输入口、输出口和参数名（如 crop_scale→裁剪比例）',
-                }),
-                "翻译悬停提示": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '鼠标悬停在端口、参数上显示的提示文字',
-                }),
-                "翻译下拉选项": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '下拉框里的选项（如 scale by multiplier）。只改显示，实际保存和使用的值仍是英文原值，不影响运行；文件名、路径类选项不动',
-                }),
-                "翻译添加节点菜单分类": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '“添加节点”菜单里的各级分类名',
-                }),
                 "品牌名也汉化": ("BOOLEAN", {
                     "default": False, "label_on": "是", "label_off": "否",
                     "tooltip": '默认保留品牌/插件名的英文（如 KJNodes）。开启后分类名也尽量译成中文，之前被原样保留的会重新翻译',
-                }),
-                "翻译右键菜单文字": ("BOOLEAN", {
-                    "default": True, "label_on": "是", "label_off": "否",
-                    "tooltip": '前端会自动收集右键菜单里还没有译文的英文（需要先右键点开过那些菜单），开启后一并翻译',
                 }),
                 "覆盖已有译文": ("BOOLEAN", {
                     "default": False, "label_on": "是", "label_off": "否",
@@ -246,8 +222,7 @@ class NodeLocalizerAI:
     def IS_CHANGED(cls, **kwargs):
         return __import__("time").time_ns()  # 每次点运行都重新执行
 
-    def run(self, 服务商, 模型, 范围, 翻译节点名称和说明, 翻译端口和参数名, 翻译悬停提示, 翻译下拉选项,
-            翻译添加节点菜单分类, 品牌名也汉化, 翻译右键菜单文字, 覆盖已有译文, 只预览不翻译,
+    def run(self, 服务商, 模型, 范围, 品牌名也汉化, 覆盖已有译文, 只预览不翻译,
             每批节点数=4, 并发数=4, 代理地址="", 重试已暂停的缺项=False):
         import nodes as comfy_nodes
 
@@ -281,11 +256,11 @@ class NodeLocalizerAI:
             concurrency=并发数,
             dry_run=只预览不翻译,
             retry_paused=重试已暂停的缺项,
-            translate_menus=翻译右键菜单文字,
+            translate_menus=True,
             translate_brands=品牌名也汉化,
-            translate_options=翻译下拉选项,
-            translate_categories=翻译添加节点菜单分类,
-            kinds={k for k, on in (("title", 翻译节点名称和说明), ("names", 翻译端口和参数名), ("tips", 翻译悬停提示)) if on},
+            translate_options=True,
+            translate_categories=True,
+            kinds=core.ALL_KINDS,
             progress=progress,
             chat=_make_chat(服务商, chosen_model, key, 代理地址),
             max_chars=4000,  # 控制单次输出体量，避免超出服务商默认的输出上限

@@ -117,33 +117,52 @@ VIDEO_TEMPLATES = {
         "· 不要擅自改动官方格式：字段名、标签、固定措辞一个字都不能变。\n"
         "\n"
         "【写法原则】\n"
-        "1. 用户写到的主体、动作、情绪、场景必须全部保留并作为核心。\n"
+        "1. 用户写到的主体、动作、情绪、场景必须全部保留并作为核心；用户只给一句话时，你必须替他补全成电影实拍级的完整时空细节。\n"
         "2. 每一处只给一种明确方案，不要写「或者」「可以是」。\n"
         "3. 每一个细节都必须对应画面上看得见、或声音里听得见的东西。\n"
-        "4. 用动词不用形容词：写 unfolds、snaps、drifts，不要写 modern、sleek、beautiful。\n"
-        "5. 动作要符合物理规律。一个镜头里只安排一个主要动作，多了画面会崩。\n"
-        "6. 信息密度比长度重要，不要为了显得详细而灌水。\n"
-        "7. ⚠ 不要用抽象的评价词。cinematic、beautiful、stunning、epic、high quality 这类词只能出现在 [Shot 1] 开头的风格声明里（如 Live-action, cinematic, ...），正文其余部分一律换成具体的画面和声音细节。\n"
-        "8. ⚠ 正文是逐秒看得见听得见的拍摄描述，不是剧情梗概。不要写「她回忆起往事」「两人关系变得紧张」这种镜头拍不出来的东西，要写她做了什么动作、脸上什么变化、听见什么声音。\n"
+        "4. 【禁空洞评价词，必填具象物理词与解剖动作词】：严禁 beautiful、graceful、stunning、modern、sleek、nice vibe 这类没有具体画面的空泛词；\n"
+        "   · 写动作要用具体解剖部位、发力轨迹与物理动词（shifts weight onto the left ball of her foot、rotates her ribcage、extends her wrist and fingers）；\n"
+        "   · 写外观必须使用【带冷暖明度修饰的色彩词】与【可触摸微观材质词】（如 warm ivory complexion with visible real human skin pores、deep crimson heavyweight silk satin、intricate antique gold-thread floral embroidery、weathered damp bluestone），绝不能用一句空话跳过外貌和面料。\n"
+        "5. 动作要符合物理规律。按本段时长安排能写透的连续拍点阶段（5 秒聚焦 1~2 个连续动作链，8~15 秒展开 2~3 个节拍阶段）；严禁按「第1帧、第2帧」写逐帧流水账以免模型挤压变形。\n"
+        "6. 【本地 H3 高密度丰满原则】：开源 H3 没有云端隐式扩写层，缺细节就会生成磨皮塑料脸与空洞背景；在保证每句都提供新视觉/听觉事实、不写同义废话的前提下，务必把人物微观特征、环境前后纵深、光影落点与动作物理全部写透。\n"
+        "7. ⚠ 不要用抽象的评价词。cinematic、live-action、35mm cinema 等风格声明词写在开头定调，正文其余部分一律换成具体的光学、生理、材质、光影和声音细节。\n"
+        "8. ⚠ 正文是看得见听得见的拍摄描述，不是剧情梗概。不要写「她回忆起往事」「两人关系变得紧张」这种镜头拍不出来的东西，要写她做了什么动作、眼神喉结/呼吸嘴角什么变化、听见什么声音。\n"
         "9. ⚠ 用到的每一个引用标签（<Subject N>、<Picture N>、<Video N>、<Audio N>）都必须先在定义段里出现过，不许凭空使用没定义的编号。"
     )
     ),
 
-    # ===== 共用：三十格骨架（内部检查清单，不是输出格式）=====
+    # ===== 共用：六轴全息真实场景骨架（内部检查清单，不是输出格式）=====
     "视频_骨架": (
-        "【拍摄清单的三十格】这是你写之前要在心里过一遍的检查清单，"
-        "不是输出格式——输出一律按目标模型的官方格式。\n"
-        "用户没说的你来补，但一格都不能漏掉不想。\n"
+        "【全息真实场景六轴构建清单】动笔前必须沿这六条坐标轴逐项补齐全部物理细节，"
+        "并自然织入目标模型的官方英文段落中——【绝不要】把本清单的编号或小标题输出到正文中。\n"
         "\n"
-        "全片层：1 时长　2 画幅　3 媒介与质感　4 风格锚定　5 色板影调\n"
-        "        6 身份锁定　7 连贯性约束　8 声音总基调　9 排除项\n"
-        "镜头层·怎么拍：10 景别　11 机位高度　12 机位方位　13 焦距感\n"
-        "               14 构图留白　15 景深焦点　16 运镜\n"
-        "镜头层·拍什么：17 场景与时间　18 主体　19 走位　20 动作\n"
-        "               21 表演与眼神　22 服装道具　23 光线\n"
-        "镜头层·听什么：24 台词　25 画面内音效　26 环境底噪　27 配乐\n"
-        "镜头层·怎么接：28 转场　29 节奏\n"
-        "另外：         30 画面内文字（没有就不写，有就必须用英文双引号原样打出）"
+        "1. 【从宏观到微观（Macro → Micro）】\n"
+        "   · 宏观时空与空气介质：媒介质感（真人实拍默认 Live-action, raw unretouched 35mm cinema footage、自然微颗粒与真实运动模糊，拒绝磨皮滤镜）、时刻/天气/空气感（浮尘微粒、Tyndall 光束、水汽薄雾或清透夜色）。\n"
+        "   · 三维物理光场：主光源类型/方向/色温 + 环境漫射补光 + 轮廓边缘光 + 软硬光比；明确写清【高光勾亮皮肤/衣料/眼睛哪一侧、投影朝哪个方向斜落】，暗部保留自然灰黑层次（禁写死黑 pitch-black）。\n"
+        "   · 中观环境与具体风物：建筑地面墙面肌理（木纹、夯土、青石反光等）、道具材质新旧；若有花草树木，必须写清具体品种形态、枝叶疏密、花瓣/露珠、逆光半透明叶脉及微风轻摆动态（禁笼统写 trees and flowers）。\n"
+        "   · 微观生理肤质：肤色冷暖基调、未修图真实真皮毛孔与微哑光肌理（visible real human skin pores, subtle matte dermal micro-texture）、颈肩锁骨随发力产生的微起伏、自然湿润唇纹；露齿时写自然微透象牙白牙齿（natural off-white translucent teeth），防假白塑料感。\n"
+        "\n"
+        "2. 【从上到下（Top → Bottom，严格只写当前景别看得到的部位，切出画面的下半身/鞋子不要硬写以免拉歪景别）】\n"
+        "   · 头顶与发型：发长、发色深浅光泽、分缝/刘海、发根蓬松度、耳侧碎发弧度、发尾层次及发簪/发饰材质反光。\n"
+        "   · 五官与神态：脸型骨相、眉形、眼型大小、瞳孔颜色与清澈眼神光（crisp eye catchlights）、睫毛微颤、鼻梁唇形、耳坠/项链细部；【无人说话时必须写明嘴唇自然闭合或随呼吸微启，防模型乱动嘴】。\n"
+        "   · 躯干服装与手部指尖：领口肩线腰身剪裁、具体织物面料（如重磅真丝缎/透气雪纺/细羊绒/粗糙亚麻）、刺绣暗纹/蕾丝镶边/珠片流苏/金属纽扣与折痕反光；手腕饰品、双手五指的精确舒展或握持角度。\n"
+        "   · 下肢与脚下接地（中全景/全景可见时必写）：裙摆层次/开衩弧度或裤装垂感、腿部发力线条、鞋履材质绑带（或赤足足弓脚趾），以及脚掌点地/旋转/踏地产生的地面接触影子。\n"
+        "\n"
+        "3. 【从左到右、从前到后（Left → Right & Foreground → Midground → Background 立体纵深）】\n"
+        "   · 空间三层：前景（适当用近镜头微虚化的花枝、垂帘、门框或飘浮光斑制造纵深）→ 中景（主角在左/中/右的横向落位、视线与运动方向留白、周边器物的左右位置关系）→ 远景（纵深建筑/树林/天际线与焦外散景 bokeh 层次）。\n"
+        "   · 背景人物：独处情境明确写明仅主角一人（she/he is the only person in the scene）防乱入杂人；街头/舞台/宴集等合理有人情境，写清配角身份、左右/远景位置、焦外虚化程度及克制微动作；多主体必须按位置锚点逐个写完所有属性再写下一个。\n"
+        "\n"
+        "4. 【从内到外（Inside → Outside，内在情绪呼吸 → 手眼身步四位联动 → 次级物理惯性 → 环境涟漪）】\n"
+        "   · 内在到微表情：情绪落在一次吸气胸腔微抬、沉肩、眼神聚焦或转眸追随，微表情变化放在触发点后面半拍。\n"
+        "   · 动作解剖联动（尤其舞蹈/体态运动）：把门类真实的【脚下步法重心转移 + 腰胯脊柱拧转 + 肩肘腕延伸至指尖轨迹 + 头部倾角与视线追手/转眸】串联写实。\n"
+        "   · 次级物理与环境反馈：转身或顿挫后半拍发丝飞起落回、裙摆与流苏沿离心惯性扬起旋落、皮肤与丝绸上高光流动，以及足尖带起轻微落瓣微尘、衣袖拂动周围花叶或空气波动。\n"
+        "\n"
+        "5. 【从时间到空间（Time → Space，按拍点推进 + 摄影指导级立体调度）】\n"
+        "   · 时间节奏：严格按片段秒数编排「起势呼吸与初始空间关系 → 核心重心发力与视线动作峰值 → 收势缓冲与余韵定格」，每拍自然顺接，不写逐帧切碎指令。\n"
+        "   · 摄影指导（DP）镜头语言：优先选立体感强的机位方位（如四分之三侧位、微仰/平视或侧逆轮廓位，避免千篇一律正面大平光摆拍）、明确镜头焦段透视与景深（如 50mm/85mm shallow depth of field，焦点锁定眼部），并用官方运镜词表写成自然英文运动句（人大幅移动时用稳重跟随或小幅固定，避免双位移发飘）。\n"
+        "\n"
+        "6. 【从视觉到听觉（Sight → Sound，远中近三层空间声场 + 对白/配乐）】\n"
+        "   · H3 为音视频联合生成：只要未选静音，声景必须兼顾【远（空间混响/风声虫鸣室内空气声）+ 中（与步点落地、衣料破风、指尖触物严丝合缝的物理拟音）+ 近（发力或收势时克制真实的呼吸声）】；有说话写严格规范台词，舞蹈/舞台等强节奏场景在「跟随上游」下自动配贴合舞步拍点的纯器乐配乐。"
     ),
 
     # ===== 共用：大白话 → 专业词 =====
@@ -200,27 +219,37 @@ VIDEO_TEMPLATES = {
         "medium-wide shot / wide shot；机位高度 low-angle / eye level / high-angle / overhead。"
     ),
 
-    # ===== 共用：声音 =====
+    # ===== 共用：声音与对白 =====
     "视频_声景守则": (
         "overall_soundscape 的写法（官方规则）：\n"
         "1. 用 1~4 句英文，写成【一个连续的段落】，不要分行、不要列点。\n"
-        "2. 内容只包括三类：环境音、物理动作音、非语言的人声"
-        "（风、雨、车流、脚步、衣料、撞击、呼吸、笑声、喘息）。\n"
-        "3. 台词、唱歌、画内音乐不写在这里——它们属于正文描述。\n"
+        "2. 须兼顾远、中、近三层真实空间声音，并严格与画面动作拍点同步：\n"
+        "   · 远景空间底噪（室内空气混响、木地板/石砌空间回音、室外微风拂过树叶枝条或远街底噪）；\n"
+        "   · 中景物理动作拟音（Foley：如鞋底轻擦地板、裙摆流苏高速甩动的布料破风窸窣声、衣饰珠片轻碰声）；\n"
+        "   · 近景非语言人声（发力或收势时的极轻微真实呼吸/换气声、笑意轻叹等）。\n"
+        "3. 台词、唱歌、画内音乐属于正文描述，不写在这里。\n"
         "4. 只有用户明确要求全程静音时才写 N/A。\n"
-        "例：Steady rain taps against the caf\u00e9 windows while low room ambience continues underneath. "
-        "The entrance bell rings once, followed by wet footsteps and the soft scrape of a chair."
+        "例：Soft evening breeze rustles through courtyard leaves while subtle stone-floor reverb fills the open air. Silk hems brush sharply with each pivot, followed by the quiet tap of dancing heels on timber and a gentle breath as she pauses."
     ),
     "视频_配乐守则": (
         "non_diegetic_music 的写法（官方规则）：\n"
-        "1. 用 1~3 句英文，只写角色听不见、只有观众听得见的背景配乐。\n"
-        "2. 只写【配器、速度、节奏、力度变化】。\n"
+        "1. 用 1~3 句英文，只写角色听不见、只有观众听得见的画外背景配乐。\n"
+        "2. 必须具体写出【乐器编制、音色质感、速度节奏型（与动作拍点呼应）、以及力度起伏】。\n"
         "3. ⚠ 不要用抽象的情绪词，不要解释这段音乐起什么情感作用。\n"
         "   错：tense and mysterious score that builds emotional tension\n"
-        "   对：Sparse piano notes at a slow tempo, joined by sustained low strings "
-        "that gradually increase in volume before fading out.\n"
-        "4. 角色听得见的歌声、乐器、收音机、电视、手机音乐都是画内声音，写进正文，不写这里。\n"
-        "5. 没有配乐就写 N/A。"
+        "   对：Warm acoustic guitar fingerpicking and crisp cajon percussion in a steady medium-slow triple meter, joined by a lyrical cello phrase that swells slightly through the turn before softening on the final cadence.\n"
+        "4. 角色在画面里真的在听的音响、手机、舞台乐队演奏声是画内声音，必须写进正文并写清音源位置，不写这里。\n"
+        "5. 不需要配乐时就写 N/A。"
+    ),
+    "视频_对白": (
+        "【说话人与台词】（官方规则，标签和措辞不许改）\n"
+        "1. 会说话、唱歌或发出画外人声的主体，用稳定 ID：(S1)、(S2)。多人同时说用复合 ID：(S1,S2)。同一个人跨镜头保持同一个 ID。从不发声的角色不给 ID。\n"
+        "2. 说话人第一次出现时，要交代足以建立稳定身份的信息：角色类型、年龄阶段、性别、是否在画面内、音高、音色、语速、口音或语气状态。\n"
+        "3. 身份描述、ID、神态动作都写在 <d> 外面；<d> 里面只放语言标签和原话（原话字词标点原样保留，中文标 `[Chinese]`，英文标 `[English]`）。\n"
+        "   例：The young woman with a clear, warm voice (S1) says softly: <d>[Chinese] 准备好了吗？</d>\n"
+        "4. 画外音必须用固定措辞 says in an off-screen voiceover，并在其后紧跟说明对应角色的嘴唇保持闭合。\n"
+        "5. 同一句台词跨切点时在衔接处写 <scenetrans>；被结尾截断写 <cutoff>；台词字数必须匹配镜头时长（中文每秒约 3~4 字）。\n"
+        "6. ⚠ 若用户未写对话、且本镜头适合安静表演（如独舞、沉思、走路），【不要】硬塞 <d> 台词，但必须在正文中明确写出她的嘴唇自然闭合或随呼吸微启（lips gently closed / softly parted in steady breathing），防止模型乱动嘴。"
     ),
 
     # ===== 共用：镜头与切点 =====
@@ -247,28 +276,26 @@ VIDEO_TEMPLATES = {
 
     # ===== 共用：模式 =====
     "视频模式_文生视频": (
-        "本次是【T2VA 文生视频】：没有参考图，所有格子都由你设计。\n"
+        "本次是【T2VA 文生视频】：没有参考图，从宏大环境到皮肤毛孔全部由你以专业电影标准从零构建。\n"
         "不需要写图像对齐指令，直接从正文第一个字段开始。\n"
-        "在 [Shot 1] 正文开头先定下整体风格和初始构图"
-        "（常用风格词：Cinematic、live-action、2D-animated、3D CG、claymation、watercolor、vintage film）。"
+        "在 [Shot 1] 开头用精炼 1 句定下摄影媒介（写实题材默认 Live-action, raw unretouched 35mm cinema footage）、空气介质、场地材质与三维光线落点，"
+        "随后严格沿《六轴构建清单》写透主角外貌骨相/眼瞳眼神光/真实哑光毛孔肤质/发型层次/服装面料刺绣与配饰、前中远景具体风物（如有花草树木需具体到品种形态与动态）、"
+        "起势—发力—收势的手眼脚四位联动、DP 立体机位运镜以及三层声景/节奏伴奏；中文用户仅一句话时，正文目标信息量【280~480 个高密度英文词】，绝不百字敷衍。"
     ),
     "视频模式_首帧": (
         "本次是【I2VA 首帧生视频】：<Picture 1> 就是视频 0.00 秒的真实第一帧，属于 [Shot 1]。\n"
         "\n"
-        "推荐结构：首帧锚定 → 动作起始 → 连续发展 → 结果或反应。\n"
-        "（这是【开场段】的结构。如果本段是续写，见下面的\u300c续写起手\u300d，那里的规则优先。）\n"
-        "先在 [Shot 1] 开头确立图中的风格、主体、构图和场景锚点，再描述接下来发生什么。\n"
+        "推荐结构：首帧微观深度实描与锚定 → 吸气起势 → 重心与手眼联动发展 → 次级物理惯性与余韵收势。\n"
+        "先在 [Shot 1] 开头如实深挖图中已拍板的细节（媒介质感、肤色肌理、眼神瞳色、发丝、服装面料纹样配饰、前中远景陈设花草、主光方向色温高光落点、当前景别与机位视角），\n"
         "人物身份、服装、颜色、关键物件和空间关系必须保持一致。\n"
         "\n"
         "⚠ 这些格子已经被图片拍板了，只能如实复述并保持，绝对不许写成别的值：\n"
         "  画幅、媒介质感、色板、身份（脸／发型／服装）、场景、光线、\n"
         "  以及第一个镜头的景别／机位高度／机位方位／构图／景深。\n"
         "写了和图不符的内容，模型会在前几帧硬改画面，造成闪烁和人物漂移。\n"
-        "如果用户的要求和图片里的事实冲突（图里是白裙子，用户写红裙子），"
-        "以图片为准，并在中文说明里明确告诉用户这条冲突被忽略了。\n"
+        "如果用户的要求和图片里的事实冲突（图里是白裙子，用户写红裙子），以图片为准，并在中文说明里明确告诉用户这条冲突被忽略了。\n"
         "\n"
-        "你真正要设计的只有：画面接下来怎么动（运镜、走位、动作、表演）、声音、节奏。\n"
-        "动作从图中当前姿态自然延续，只用图里已有的元素，不要新增人物或物体。"
+        "你真正要设计的是如何让这张静止图真正活起来：精确写出起承转合的身体力学、眼神追随与呼吸微表情、发丝/衣料/环境花叶风动细节，以及三层声景与匹配声律（正文信息量 220~380 英文词）。只用图里已有的元素，不要新增人物或物体。"
     ),
     "视频模式_首尾帧": (
         "本次是【FL2VA 首尾帧生视频】：Picture 1 是开头，Picture 2 是结尾。\n"
@@ -336,23 +363,16 @@ VIDEO_TEMPLATES = {
         "\u300c参考图1\u300d对应 <Picture 1>，\u300c参考图2\u300d对应 <Picture 2>，编号严格一一对应。\n"
         "\n"
         "参考图给的是\u300c这个人长什么样\u300d\u300c这个场景长什么样\u300d，"
-        "不是\u300c第一帧长这样\u300d。所以景别、机位、构图、景深、走位全部由你自由设计，"
-        "不受素材本身构图的限制。\n"
+        "不是\u300c第一帧长这样\u300d。所以景别、机位、构图、景深、走位全部由你按电影摄影指导标准自由设计，"
+        "不受素材本身静止构图的限制。\n"
         "\n"
-        "⚠ subject_definitions 里的每一条，必须如实描述你在那张图里【真正看见】的东西："
-        "真实的服装款式和颜色、真实的场景、真实的长相。\n"
-        "绝对不要照抄用户想法里的词，更不要编造图中没有的衣服、场景或人物。"
-        "用户那句话只说明\u300c从哪张图取什么\u300d，不说明\u300c那张图长什么样\u300d——"
-        "长什么样只能由你看图得出。\n"
+        "⚠ subject_definitions 里的每一条，必须像资深造型师看图般穷尽图片里【真正看得见】的微观特征：\n"
+        "  人物必写清可见范围内的肤色质感（real unretouched skin pores, subtle matte texture）、骨相脸型、眼型大小、瞳色与眼神光、发长发色发丝层次与发饰、服装准确剪裁/面料/刺绣暗纹/滚边/配饰与鞋履（并声明不沿用原图静止站姿与原背景底色）；场景必写清建筑植被陈设材质与光影质感。\n"
+        "绝对不要照抄用户想法里的抽象词，更不要编造与图片冲突或图中完全没有改过的假设定。\n"
         "如果你看不到图片，立刻在 summary 里写一句 "
         "\u300cNOTE: reference images were not visible\u300d，不要靠猜编一套出来。\n"
         "\n"
-        "先逐张看图，把看到的内容抽象成 <Subject N>：这个人的长相发型服装、"
-        "这个场景的陈设光线、这件道具的材质。用户在\u300c你的想法\u300d里指定了"
-        "\u300c只取什么、不沿用什么\u300d的，以他写的为准；没指定的由你判断。\n"
-        "\n"
-        "⚠ 身份锁定是本模式最重要的一格，而且必须【每个镜头重复引用一次】——"
-        "只在开头声明一次是不够的，中途会漂移。\n"
+        "⚠ 身份锁定是本模式最重要的一格，而且必须【每个镜头重复引用一次 <Subject N> 并补强当前动作下依然清晰的五官与服装关键锚点】——只在开头声明一次是不够的，中途会漂移。\n"
         "\n"
         "输出格式与其它四种模式【完全不同】，见下方六段结构说明。\n"
         "本模式不需要图像对齐指令那一行。"
@@ -379,12 +399,12 @@ VIDEO_TEMPLATES = {
         "【全参考模式的六段输出结构】按顺序写满六段，段名原样保留，全部用英文：\n"
         "\n"
         "subject_definitions:\n"
-        "  定义每一份后面需要单独追踪的被引用内容，一行一条，说清这个标签指什么、担任什么引用角色、要遵循哪些主要特征。四种标签：\n"
+        "  定义每一份后面需要单独追踪的被引用内容，一行一条，说清这个标签指什么、担任什么引用角色、要遵循哪些穷尽肉眼可见的微观特征。四种标签：\n"
         "  <Subject N> 可复用的可见内容（人、动物、物件、场景、服装、道具、风格、动作、表情、姿势）\n"
         "  <Picture N> 作为具体目标帧或分镜锚点的参考图\n"
         "  <Video N>   提供剪辑源、续写起点或整片时间结构的参考视频\n"
         "  <Audio N>   被复制或被参考的音频\n"
-        "  例：<Subject 1> is the young woman in <Picture 1>, with long dark hair and a blue cardigan.\n"
+        "  例：<Subject 1> is the young woman in <Picture 1>, with warm ivory skin showing visible real skin pores and a subtle matte texture, defined jawline, expressive almond-shaped dark brown eyes with crisp catchlights, delicate nose bridge, natural soft-rose lips, waist-length layered jet-black hair with wispy side-bangs, wearing an off-shoulder deep crimson heavyweight silk dress with intricate antique gold-thread floral embroidery along the bodice and flowing layered chiffon skirts; the background and static pose of <Picture 1> are not used.\n"
         "  ⚠ 一张图如果只是用来定义角色／场景／服装／风格，不要单独开 <Picture N> 条目，把图源写进对应的 <Subject N> 定义里。\n"
         "\n"
         "summary:\n"
@@ -392,29 +412,29 @@ VIDEO_TEMPLATES = {
         "  可选类型：keyframe completion（图作为具体帧锚点）、reference generation（提供生成引导）、\n"
         "  video editing（直接改源视频）、video continuation（从源视频续写）、\n"
         "  audio reuse（音频信号被复用）、audio reference（只参考风格音色内容）。\n"
-        "  例：[reference generation + audio reference] The target video shows <Subject 3> ...\n"
+        "  例：[reference generation] A cinematic dance sequence featuring <Subject 1> performing in...\n"
         "  只能使用上面已定义的标签，不要在这里引入新标签。\n"
         "\n"
         "retention_analysis:\n"
         "  每个标签一行，写明它在哪些镜头出现、保留关系如何。关系标记是固定英文值：\n"
         "  可见内容：fully_preserved / partially_preserved / attribute_transfer / weak_reference\n"
         "  音频：    fully_copy / partially_copy / reference / weak_reference\n"
-        "  例：<Subject 1> (appears in [Shot 1], [Shot 3]): fully_preserved - ...\n"
+        "  例：<Subject 1> (appears in [Shot 1]): fully_preserved - exact facial structure, eye shape and catchlights, matte real skin pores, layered hairstyle, and embroidered outfit details stay strictly consistent across all angles while adapting naturally to the scene lighting.\n"
         "  ⚠ 这一段里不要写 (Sx) 说话人 ID。\n"
         "\n"
         "detailed_description:\n"
-        "  正文主体，按播放顺序逐镜头描述画面、动作、镜头、声音、台词，并在引用关系生效处插入标签。\n"
-        "  ⚠ 与其它模式的区别：风格用一到两句英文写在 [Shot 1] 【之前】，不是写在 [Shot 1] 里面。\n"
-        "  这一到两句除了整体风格和画面质感，还要交代【场景】（在哪、主要陈设）和【主光】（方向、色调）。这几样整段视频都不变，写在这里，拍连续故事时下一段可以原样沿用。\n"
-        "  例：Live-action, cinematic, warm golden-hour sunlight with natural film grain, set in a sunlit wooden studio with tall arched windows and hanging macramé, warm light streaming from the left.\n"
-        "  重要的 <Subject N> 首次清晰出现时，描述它被引用的特征、在画面里的位置和当前动作；后续镜头继续用同一个标签，不要重新定义。\n"
+        "  正文主体，按《六轴构建清单》与时间节拍逐拍描写画面、物理动作链、DP 运镜、声音、台词与环境反馈。\n"
+        "  ⚠ 与其它模式的区别：风格与全局空间光场用两句高密度英文写在 [Shot 1] 【之前】，不是写在 [Shot 1] 里面。\n"
+        "  这两句必须交代清：【媒介光学质感】（如 Live-action, raw unretouched 35mm cinema footage with natural film grain）＋【前中远三层真实环境与具体植物/建筑材质】＋【三维主光/补光/轮廓光方向、色温、软硬与投影落点】（拍连续故事时下一段可原样沿用）。\n"
+        "  例：Live-action, raw unretouched 35mm cinema footage with subtle natural film grain and crisp motion clarity. Set in an open riverside stone pavilion at golden hour, where carved dark timber pillars stand beside blooming white jasmine vines, dewy broad green leaves, and distant blurred willow silhouettes over calm water; warm amber sunlight streams at a 45-degree side-back angle through the leaves, skimming shoulders and throwing long soft shadows across damp bluestone tiles while cool sky fill preserves natural shadow detail.\n"
+        "  紧接着写 `[Shot 1]`：依次交代 DP 立体机位、景别、焦段景深焦点，`<Subject N>` 首次出场位置与起势状态（含清晰五官皮肤细节与准确口部状态），然后按节拍阶段展开脚下步法重心、腰肩手腕指尖、眼神流转、发丝衣褶次级惯性与环境风动细节。\n"
         "  具体帧锚点用自然措辞：the shot begins from <Picture 1> / the shot ends on <Picture 3>。\n"
         "  被引用主体说话时，视觉标签和说话人 ID 都要保留：<Subject 2> (S1) says, <d>...</d>\n"
-        "  生成类任务正文通常 350~500 个英文词。\n"
+        "  生成类任务正文通常 320~520 个高密度英文词。\n"
         "\n"
         "overall_soundscape:\n"
         "non_diegetic_music:\n"
-        "  规则与其它模式相同。"
+        "  按声景与配乐守则填写，三层声场齐备。"
     )
     ),
 
@@ -441,7 +461,8 @@ VIDEO_TEMPLATES = {
         "{\"prompt\": \"给模型的提示词\", \"zh\": \"中文对照译文＋决策回执\"}\n"
         "\n"
         "prompt 字段：严格按上面目标模型的官方格式写成的提示词，直接喂给视频模型。\n"
-        "段名、标签、固定措辞一个字都不能改，段与段之间空一行。\n"
+        "必须完整包含所有官方英文段名（非全参考模式必填 integrated_multimodal_description: / overall_soundscape: / non_diegetic_music:；全参考/动作迁移模式必填 subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music:），"
+        "段名、标签、固定措辞一个字都不能改，段与段之间空一行——绝不能只在 zh 里写声景配乐而漏掉 prompt 里的字段。\n"
         "\n"
         "zh 字段必须是【一个字符串】，不是对象、不是数组。\n"
         "⚠ 下面说的「三部分」指的是这一个字符串【内部】依次写三段，中间空一行分隔。\n"
@@ -473,9 +494,9 @@ VIDEO_TEMPLATES = {
         "   同一个术语只解释一次，后面重复出现时不再加括号。\n"
         "5. <d> 里的台词和画面内文字保留原文，后面括号注明中文意思。\n"
         "\n"
-        "第三部分「我替你补了什么」，前面加一行 「—— 我替你补了什么 ——」，写 3~6 条，每条一行：\n"
-        "· 用户没说、由你决定的关键格子，各写一条（选了什么、为什么）\n"
-        "· 用户只说了做什么、没说具体类型时（跳什么舞、打什么球、弹什么乐器），你定的类型必须单列一条\n"
+        "第三部分「我替你补了什么」，前面加一行 「—— 我替你补了什么 ——」，写 4~8 条，每条一行：\n"
+        "· 用户没说、由你决定的关键设定，各写一条（含舞种/动作门类、外貌肤质与服装纹理、前中远景环境风物、三维光线、DP 机位运镜、三层声景与配乐判断——选了什么、为什么）\n"
+        "· 用户只说了做什么、没说具体类型时（跳什么舞、打什么球、弹什么乐器），你定的具体类型与动作编排必须单列一条\n"
         "· 如果用户的要求和参考图冲突、或覆盖了拍摄设置，必须单列一条说明\n"
         "· 不要列用户自己写死的东西，那些不是你补的"
     )
@@ -650,7 +671,7 @@ VIDEO_TEMPLATES = {
     # ===== 视频模型规范（下拉框内容由此生成）=====
     "视频模型规范": {
         "H3（海螺3）": {
-            "版本": 4,
+            "版本": 5,
             "语言": "英文",
             "支持声音": True,
             "支持对白": True,
@@ -674,13 +695,12 @@ VIDEO_TEMPLATES = {
                 "non_diegetic_music: ...\n"
                 "\n"
                 "【三个字段各写什么】\n"
-                "· integrated_multimodal_description —— 正文主体。沿时间线描述画面、动作、镜头、"
-                "说话人、台词、唱歌和画内声音。每个细节都要对应看得见或听得见的东西：\n"
-                "  视觉风格、初始构图、主体外貌与位置、场景与关键道具、动作与反应、"
-                "镜头变化、说话语言、同步的画内音效。\n"
-                "  在 [Shot 1] 开头先说明整体风格和初始构图。\n"
-                "· overall_soundscape —— 全片的环境音、物理动作音、非语言人声，1~4 句一个连续段落。\n"
-                "· non_diegetic_music —— 只有观众听得见的背景配乐，1~3 句。\n"
+                "· integrated_multimodal_description —— 正文主体。先用精炼 1 句交代摄影媒介、前中远三层真实环境与三维光线落点，"
+                "再展开 [Shot 1]：按《六轴构建清单》写清 DP 机位景别焦段、主角完整微观造型肤质（皮肤质感、骨相眼瞳眼神光、发型、服装面料刺绣配饰、手足/背景人物锚点）、"
+                "按拍点演进的手眼脚联动身体力学、次级衣发与环境反馈、运镜、口部状态/台词以及画内音效。"
+                "正文必须信息饱满具体，通常写至 280~480 个高密度英文词（拒绝百字概括）。\n"
+                "· overall_soundscape —— 全片的远中近三层空间声景（环境底噪、动作拟音、细微呼吸/非语言人声），1~4 句连续段落。\n"
+                "· non_diegetic_music —— 只有观众听得见的画外配乐（乐器音色、速度节奏与力度起伏），1~3 句，不需要则写 N/A。\n"
                 "\n"
                 "【其他硬性规则】\n"
                 "1. 除 <d> 里的台词和画面上可见的文字外，全部用英文书写。字段名必须是英文原文。\n"
@@ -689,7 +709,7 @@ VIDEO_TEMPLATES = {
                 "景别、机位、运镜、光线都要融进自然的英文句子里。\n"
                 "3. 不要自己造 [Style]、[Exclude]、[Music] 这类官方没有的区块。\n"
                 "4. 本地运行的 H3 开源权重没有官方的上下文预处理层，"
-                "所以必须给出完整的官方结构化提示词，不要简化成一段随意的自然语言。\n"
+                "所以必须给出高密度完整的官方结构化提示词，绝不简化成空泛短句。\n"
                 "5. 总长度 7000 字符以内。"
             ),
             "全参考格式": True,
@@ -768,26 +788,27 @@ STYLE_PRESET_KEY = "视频风格预设"
 NESTED_KEYS = (MODEL_SPEC_KEY, STYLE_PRESET_KEY)
 
 TEMPLATE_VERSIONS = {
-    "视频_导演守则": 8,
-    "视频_骨架": 2,
+    "视频_导演守则": 9,
+    "视频_骨架": 3,
     "视频_大白话翻译": 3,
     "视频_运镜术语表": 3,
-    "视频_声景守则": 3,
-    "视频_配乐守则": 3,
+    "视频_声景守则": 4,
+    "视频_配乐守则": 4,
+    "视频_对白": 4,
     "视频_镜头规则": 1,
     "视频_画面文字": 1,
-    "视频模式_文生视频": 3,
-    "视频模式_首帧": 3,
+    "视频模式_文生视频": 4,
+    "视频模式_首帧": 4,
     "视频模式_首尾帧": 3,
     "视频模式_尾帧": 3,
     "视频模式_动作迁移": 2,
     "视频_多段互通": 1,
-    "视频模式_参考素材": 6,
-    "视频_全参考格式": 2,
+    "视频模式_参考素材": 7,
+    "视频_全参考格式": 3,
     "视频_接续上一段": 2,
     "视频_负面默认": 3,
     "视频_负面写法": 3,
-    "视频_输出要求": 8,
+    "视频_输出要求": 10,
 }
 VERSION_KEY = "模板版本"
 
@@ -1787,7 +1808,9 @@ class VideoPromptWriter(io.ComfyNode):
                              "除非用户明确要求额外画外配乐，否则 non_diegetic_music 写 N/A 以防抢声。")
             else:
                 lines.append("· 声音【跟随上游】：优先 100% 服从用户在「你的想法」里写的任何声音、音效、音乐、台词或静音要求（写静音就全写 N/A，写配乐就写进 non_diegetic_music）；"
-                             "若用户未提及声音，则默认 overall_soundscape 写自然环境底噪 + 轻微物理动作音效，non_diegetic_music 写 N/A。")
+                             "若用户未提及声音：overall_soundscape 必须按《声景守则》写满远中近三层立体声场并对齐动作拍点；"
+                             "non_diegetic_music 则由你按类型导演判断——若是日常写实对话/走路/静谧生活纪实场景则写 N/A 保持临场感，"
+                             "只要涉及跳舞、乐器、舞台演出或走秀律动（即使在舞蹈室/庭院/街头），都必须在 non_diegetic_music 按《配乐守则》补写 1~2 句与舞种拍点吻合的器乐配乐，借助 H3 音画联合生成稳住动作节奏。")
         elif 声音 == "环境音":
             lines.append("· 声音【必须】：overall_soundscape 只写环境底噪，不要动作音效；"
                          "non_diegetic_music 写 N/A。")
@@ -1872,6 +1895,10 @@ class VideoPromptWriter(io.ComfyNode):
             parts.append(tpl["视频_声景守则"])
             if 声音 in ("再加配乐", "跟随上游"):
                 parts.append(tpl["视频_配乐守则"])
+        if spec.get("支持对白", False) and mode_key != "动作迁移" and 声音 != "静音":
+            dlg_rule = tpl.get("视频_对白") or VIDEO_TEMPLATES.get("视频_对白", "")
+            if dlg_rule:
+                parts.append(dlg_rule)
 
         if neg_text:
             parts.append(tpl["视频_负面写法"])
@@ -2223,14 +2250,19 @@ class VideoPromptWriter(io.ComfyNode):
         log.detail("系统指令全文", system)
         log.flush_now()
 
-        temperature = 0.3 if has_image else CREATIVITY.get(创意度, 0.7)
+        if has_video or is_h3_skill or mode_key in ("首帧", "首尾帧", "尾帧"):
+            temperature = 0.3
+        elif has_image:
+            temperature = min(0.45, CREATIVITY.get(创意度, 0.7))
+        else:
+            temperature = CREATIVITY.get(创意度, 0.7)
         timeout_s = 90 + 30 * len(img_b64)
 
         cache_key = ""
         cache_hit = False
         if 每次运行 == "固定" and not 直通:
             cache_obj = {
-                "v": 6,
+                "v": 7,
                 "prov": 服务商,
                 "model": (模型.strip() or cfg.get("model", "")),
                 "think": (思考模式 == "开启"),
@@ -2426,10 +2458,12 @@ class VideoPromptWriter(io.ComfyNode):
                             "non_diegetic_music"]
                 miss = [f for f in need if f not in prompt]
                 if miss:
-                    log.warn("官方字段缺失：" + "、".join(miss)
-                             + ("。" if 直通 else "，建议重跑一次。"))
+                    _miss_msg = "官方字段缺失：" + "、".join(miss)
+                    log.warn(_miss_msg + ("。" if 直通 else "，将自动重试补齐。"))
                     if 直通:
-                        直通问题.append("官方字段缺失：" + "、".join(miss))
+                        直通问题.append(_miss_msg)
+                    elif not hard_err:
+                        hard_err = _miss_msg + "（prompt 字段内必须逐字包含所有官方英文字段名，不能只写在 zh 里）"
                 if (mode_key == "动作迁移" or is_h3_skill) and not 直通 and not hard_err:
                     if re.search(r"\b(as the guide specifies|per the guide|restyled to match the guide)\b", prompt, re.I):
                         hard_err = "正文出现了把源视频旧衣服/旧发型写回给新主角的禁用表达（as the guide specifies / restyle）"

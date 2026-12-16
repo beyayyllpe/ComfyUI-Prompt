@@ -30,7 +30,7 @@ _bad_raw = []  # 解析失败的原始返回（只留最近几条，写进日志
 
 DEFAULT_GLOSSARY = {
     "seed": "种子", "steps": "步数", "cfg": "CFG", "sampler": "采样器", "sampler_name": "采样器",
-    "scheduler": "调度器", "denoise": "降噪强度", "latent": "潜空间", "mask": "遮罩",
+    "scheduler": "调度器", "denoise": "降噪强度", "latent": "Latent", "mask": "遮罩",
     "conditioning": "条件", "positive": "正面", "negative": "负面", "prompt": "提示词",
     "image": "图像", "images": "图像", "video": "视频", "audio": "音频", "model": "模型",
     "clip": "CLIP", "vae": "VAE", "lora": "LoRA", "controlnet": "ControlNet",
@@ -109,7 +109,7 @@ OVERRIDE_TEMPLATE = {
             "输出": {"输出口英文名": "中文"}, "提示": {"参数或端口英文名": "悬停提示的中文"},
         }
     },
-    "分类": {"_示例_Latent": "潜空间"},
+    "分类": {"_示例_image": "图像"},
     "菜单": {"_示例_Add Node": "添加节点"},
     "选项": {"_示例_scale by multiplier": "按倍数缩放"},
 }
@@ -685,8 +685,8 @@ SYSTEM_TEMPLATE = """你是一名资深的软件本地化翻译官，长期为 C
 【怎么判断翻不翻】
 1. 应当翻译：普通英文单词和短语。snake_case、camelCase、全大写下划线形式的名字，先还原成英文含义再翻译。
    例：crop_scale→裁剪比例；aspect_ratio→宽高比；min_padding_allowed→最小留白；jpeg_quality→JPEG 质量；seamless_loop→无缝循环；IMAGE→图像；mask_out→输出遮罩。
-2. 应当保留英文（原样返回）：模型/算法/项目/品牌名与专有缩写（如 ControlNet、VAE、CLIP、LoRA、SDXL、Flux、GGUF、IPAdapter、SAM、YOLO、KJNodes、rgthree）、文件格式、代码、占位符（{}、%s）、快捷键（Ctrl+C）、单位、版本号。
-3. 混合时，保留专有名词，其余翻译：VAE Decode→VAE 解码；lora_name_15→LoRA 15；Load CLIP→加载 CLIP；top_p→Top-P（核采样）这类业内通用参数名，可保留英文，也可括注中文，你自己权衡哪个更易懂。
+2. 应当保留英文（原样返回）：模型/算法/项目/品牌名与专有缩写（如 Latent、ControlNet、VAE、CLIP、LoRA、SDXL、Flux、GGUF、IPAdapter、SAM、YOLO、KJNodes、rgthree）、文件格式、代码、占位符（{}、%s）、快捷键（Ctrl+C）、单位、版本号。
+3. 混合时，保留专有名词，其余翻译：VAE Decode→VAE 解码；lora_name_15→LoRA 15；Load CLIP→加载 CLIP；video_latent→视频 Latent；top_p→Top-P（核采样）这类业内通用参数名，可保留英文，也可括注中文，你自己权衡哪个更易懂。
 4. 拿不准时，选对中文用户更容易理解的写法；确实应该保留的，就原样返回，这是合法的答案。
 
 【各类文字的写法】
@@ -737,7 +737,7 @@ CATEGORY_TASK_ALL = (
     "本任务中品牌/插件名也要汉化：给每个分类名起一个简短的中文菜单名（不超过 8 个汉字）。"
     "品牌或插件名可以取其含义或加类别词，例如 KJNodes→KJ工具节点，Efficiency Nodes→效率节点，"
     "rgthree→rgthree 工具集，ControlNet Preprocessors→ControlNet 预处理器；"
-    "通用词直接翻译（Latent→潜空间，utilities→工具）；实在无法翻译的专有缩写保留英文并加类别词（如 SEEDVR2→SEEDVR2 放大）。"
+    "通用词直接翻译（image→图像，utilities→工具）；Latent 等术语保留英文；实在无法翻译的专有缩写保留英文并加类别词（如 SEEDVR2→SEEDVR2 放大）。"
     "不要原样返回英文。\n"
     "返回 JSON 对象：键是 segment 原文，值是中文名。\n\n"
 )

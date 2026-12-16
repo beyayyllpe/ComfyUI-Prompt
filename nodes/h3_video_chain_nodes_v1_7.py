@@ -1257,13 +1257,13 @@ class H3SeparateAVLatent:
             "required": {
                 "av_latent": (
                     "LATENT",
-                    {"tooltip": "连接 H3 原生联合音视频潜空间；支持本文件前缀复制节点输出。"},
+                    {"tooltip": "连接 H3 原生联合音视频 Latent；支持本文件前缀复制节点输出。"},
                 )
             }
         }
 
     RETURN_TYPES = ("LATENT", "LATENT")
-    RETURN_NAMES = ("video_latent", "audio_latent")
+    RETURN_NAMES = ("视频Latent", "音频Latent")
     FUNCTION = "split"
     CATEGORY = CATEGORY
     DESCRIPTION = (
@@ -1271,7 +1271,7 @@ class H3SeparateAVLatent:
         "单独的视频 noise_mask 只传给视频，不伪造音频掩码。"
     )
 
-    @h3t_logged("H3 音视频潜空间分离")
+    @h3t_logged("H3 音视频latent分离")
     def split(self, av_latent):
         video, audio = _split_h3_latent(av_latent, "H3 联合潜空间")
 
@@ -1337,5 +1337,5 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3LatentPrefixCopy": "H3 潜空间前缀复制",
     "MiniMaxH3LatentSave": "H3 潜空间保存",
-    "H3SeparateAVLatent": "H3 音视频潜空间分离",
+    "H3SeparateAVLatent": "H3 音视频latent分离",
 }

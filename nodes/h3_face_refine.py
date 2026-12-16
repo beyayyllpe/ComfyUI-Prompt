@@ -196,8 +196,21 @@ def extract_faces_pipeline(
             }
             return dummy, face_data, dummy_n, False
 
-        # 第 2 步：单人模式 vs 默认全部修复
-        if single_person:
+        ref_detail_512: Optional[np.ndarray] = None
+        if ref_face is not None:
+            try:
+                ref_detail_512 = fc.extract_reference_detail_map(
+                    fc.tensor_frame_to_u8(ref_face[0]),
+                    detector,
+                    expand_factor=float(expand_factor),
+                    target_size=512,
+                )
+            except Exception as exc:
+                _LOG.warning("[H3 人脸追踪提取] 参考人脸肤质细节提取跳过（%s）。", exc)
+                ref_detail_512 = None
+
+        # 第 2 步：单人模式 vs 全部修复（最大人脸数==1 且接了参考人脸时同样用 ArcFace 锁定主角）
+        if single_person or (int(max_faces) == 1 and ref_face is not None and len(tracks) > 1):
             if ref_face is not None:
                 chosen = _match_track_by_reference(tracks, video, ref_face, detector, auto_download, rec_model=rec_model)
             else:
@@ -388,6 +401,7 @@ def extract_faces_pipeline(
         "cell_size": eff_cell,
         "atlas_size": (atlas_w, atlas_h),
         "expand_factor": float(expand_factor),
+        "ref_detail_512": ref_detail_512,
         "slots": [
             {
                 "slot_idx": sr["slot_idx"],
