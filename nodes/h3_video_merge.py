@@ -261,29 +261,9 @@ def _match_audio_channels(t, target_c):
     return _t.cat((t, _t.zeros(*t.shape[:-2], target_c - c, t.shape[-1], dtype=t.dtype, device=t.device)), dim=-2)
 
 
-def _ghost_free_flow_blend(held_f, cur_ov, ws, task=""):
-    """对段间重合帧执行双向光流对齐 + 像素级防重影门控混合；漂移过大时自动收紧切缝帧数防双影。"""
+def _init_flow_ctx(h, w, device):
+    """构建光流对齐所需的可复用缩放网格与 DIS 光流实例。"""
     import torch as _t
-    import torch.nn.functional as _F
-
-    n = int(held_f.shape[0])
-    h, w = int(held_f.shape[1]), int(held_f.shape[2])
-    ov_mean = float((held_f - cur_ov).abs().mean().item())
-
-    # 若段间整体漂移较大（如首采与次段动态分歧明显），缩紧到中段 4 帧过渡，避免长达 0.9s 的半透明双人影
-    ws_eff = list(ws)
-    tight_cut = ov_mean > 0.048 and n > 6
-    if tight_cut:
-        mid = n // 2
-        cut_s = max(0, mid - 2)
-        cut_e = min(n, cut_s + 4)
-        fast_ws = _smooth_w(cut_e - cut_s)
-        ws_eff = [0.0 if i < cut_s else (1.0 if i >= cut_e else fast_ws[i - cut_s]) for i in range(n)]
-        h3t_log(
-            task,
-            f"  【接缝过渡】段间画面差异较大（MAE={ov_mean:.4f}>0.048），自动收紧为中段 {cut_e - cut_s} 帧快速对齐过渡防双影。",
-            _lg.WARNING,
-        )
 
     use_flow = True
     try:
@@ -303,13 +283,88 @@ def _ghost_free_flow_blend(held_f, cur_ov, ws, task=""):
     scale = min(1.0, 384.0 / float(max(h, w)))
     fh = max(32, int(round(h * scale)) // 2 * 2)
     fw = max(32, int(round(w * scale)) // 2 * 2)
-
-    gy = _t.linspace(-1.0, 1.0, h, device=held_f.device, dtype=_t.float32)
-    gx = _t.linspace(-1.0, 1.0, w, device=held_f.device, dtype=_t.float32)
+    gy = _t.linspace(-1.0, 1.0, h, device=device, dtype=_t.float32)
+    gx = _t.linspace(-1.0, 1.0, w, device=device, dtype=_t.float32)
     grid_y, grid_x = _t.meshgrid(gy, gx, indexing="ij")
     sx_flow = (float(w) / float(fw)) * (2.0 / float(max(w - 1, 1)))
     sy_flow = (float(h) / float(fh)) * (2.0 / float(max(h - 1, 1)))
+    return {
+        "use_flow": use_flow, "cv2": cv2, "np": np, "dis": dis,
+        "h": h, "w": w, "fh": fh, "fw": fw,
+        "grid_x": grid_x, "grid_y": grid_y, "sx_flow": sx_flow, "sy_flow": sy_flow,
+    }
 
+
+def _flow_warp_pair_blend(ha, cb, wi, ctx):
+    """用 DIS 双向光流将两帧向 wi 时刻对齐，并做连续陡峭 smoothstep 防重影混合。"""
+    import torch as _t
+    import torch.nn.functional as _F
+
+    a_warp = ha
+    b_warp = cb
+    if ctx["use_flow"]:
+        try:
+            cv2, np, dis = ctx["cv2"], ctx["np"], ctx["dis"]
+            h, w, fh, fw = ctx["h"], ctx["w"], ctx["fh"], ctx["fw"]
+            ha_np = (ha.detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
+            cb_np = (cb.detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
+            ga = cv2.resize(cv2.cvtColor(ha_np, cv2.COLOR_RGB2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+            gb = cv2.resize(cv2.cvtColor(cb_np, cv2.COLOR_RGB2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
+
+            flow_ab = dis.calc(ga, gb, None)
+            flow_ba = dis.calc(gb, ga, None)
+            flow_mid = cv2.GaussianBlur(0.5 * (flow_ab - flow_ba), (5, 5), 1.2)
+            step_a = -wi * flow_mid
+            step_b = (1.0 - wi) * flow_mid
+
+            fa_t = _t.from_numpy(step_a).to(device=ha.device, dtype=_t.float32)
+            fb_t = _t.from_numpy(step_b).to(device=ha.device, dtype=_t.float32)
+            if fh != h or fw != w:
+                fa_t = _F.interpolate(fa_t.movedim(-1, 0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=True).squeeze(0).movedim(0, -1)
+                fb_t = _F.interpolate(fb_t.movedim(-1, 0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=True).squeeze(0).movedim(0, -1)
+
+            grid_a = _t.stack((ctx["grid_x"] + fa_t[..., 0] * ctx["sx_flow"], ctx["grid_y"] + fa_t[..., 1] * ctx["sy_flow"]), dim=-1).unsqueeze(0)
+            grid_b = _t.stack((ctx["grid_x"] + fb_t[..., 0] * ctx["sx_flow"], ctx["grid_y"] + fb_t[..., 1] * ctx["sy_flow"]), dim=-1).unsqueeze(0)
+            a_warp = _F.grid_sample(ha.movedim(-1, 0).unsqueeze(0), grid_a, mode="bilinear", padding_mode="border", align_corners=True).squeeze(0).movedim(0, -1)
+            b_warp = _F.grid_sample(cb.movedim(-1, 0).unsqueeze(0), grid_b, mode="bilinear", padding_mode="border", align_corners=True).squeeze(0).movedim(0, -1)
+        except Exception:
+            a_warp = ha
+            b_warp = cb
+
+    # 连续陡峭 smoothstep 门控：未对齐处平滑压缩半透明重影时长，同时彻底消除 0/1 二值硬跳
+    res = (a_warp - b_warp).abs().mean(dim=-1, keepdim=True)
+    res_s = _F.avg_pool2d(res.movedim(-1, 0).unsqueeze(0), kernel_size=5, stride=1, padding=2).squeeze(0).movedim(0, -1)
+    ghost_gate = ((res_s - 0.045) / 0.075).clamp(0.0, 1.0)
+    u_s = max(0.0, min(1.0, (wi - 0.5) * 2.6 + 0.5))
+    w_steep = u_s * u_s * (3.0 - 2.0 * u_s)
+    w_pix = (1.0 - ghost_gate) * wi + ghost_gate * w_steep
+    return ((1.0 - w_pix) * a_warp + w_pix * b_warp).clamp(0.0, 1.0)
+
+
+def _ghost_free_flow_blend(held_f, cur_ov, ws, task=""):
+    """对段间重合帧执行双向光流对齐 + 连续防重影门控混合；极端漂移时自动收紧切缝帧数防双影。"""
+    import torch as _t
+
+    n = int(held_f.shape[0])
+    h, w = int(held_f.shape[1]), int(held_f.shape[2])
+    ov_mean = float((held_f - cur_ov).abs().mean().item())
+
+    # 仅在整段重合区极端漂移（如强制景别大改）时收紧为中段 8 帧过渡，避免误伤软释放正常姿态推进
+    ws_eff = list(ws)
+    tight_cut = ov_mean > 0.095 and n > 10
+    if tight_cut:
+        mid = n // 2
+        cut_s = max(0, mid - 4)
+        cut_e = min(n, cut_s + 8)
+        fast_ws = _smooth_w(cut_e - cut_s)
+        ws_eff = [0.0 if i < cut_s else (1.0 if i >= cut_e else fast_ws[i - cut_s]) for i in range(n)]
+        h3t_log(
+            task,
+            f"  【接缝过渡】段间画面差异较大（MAE={ov_mean:.4f}>0.095），自动收紧为中段 {cut_e - cut_s} 帧对齐过渡防双影。",
+            _lg.WARNING,
+        )
+
+    ctx = _init_flow_ctx(h, w, held_f.device)
     out_frames = []
     for i in range(n):
         wi = float(ws_eff[i])
@@ -321,47 +376,45 @@ def _ghost_free_flow_blend(held_f, cur_ov, ws, task=""):
         if wi >= 0.998:
             out_frames.append(cb)
             continue
-
-        a_warp = ha
-        b_warp = cb
-        if use_flow:
-            try:
-                ha_np = (ha.detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
-                cb_np = (cb.detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
-                ga = cv2.resize(cv2.cvtColor(ha_np, cv2.COLOR_RGB2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
-                gb = cv2.resize(cv2.cvtColor(cb_np, cv2.COLOR_RGB2GRAY), (fw, fh), interpolation=cv2.INTER_AREA)
-
-                # flow_ab: held -> cur（在 held 坐标定义），flow_ba: cur -> held（在 cur 坐标定义）
-                flow_ab = dis.calc(ga, gb, None)
-                flow_ba = dis.calc(gb, ga, None)
-                # 近似中点连续流场并轻微高斯平滑减少块状撕裂：将两段各自向 wi 时刻插值点对齐
-                flow_mid = cv2.GaussianBlur(0.5 * (flow_ab - flow_ba), (5, 5), 1.2)
-                step_a = -wi * flow_mid
-                step_b = (1.0 - wi) * flow_mid
-
-                fa_t = _t.from_numpy(step_a).to(device=held_f.device, dtype=_t.float32)
-                fb_t = _t.from_numpy(step_b).to(device=held_f.device, dtype=_t.float32)
-                if fh != h or fw != w:
-                    fa_t = _F.interpolate(fa_t.movedim(-1, 0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=True).squeeze(0).movedim(0, -1)
-                    fb_t = _F.interpolate(fb_t.movedim(-1, 0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=True).squeeze(0).movedim(0, -1)
-
-                grid_a = _t.stack((grid_x + fa_t[..., 0] * sx_flow, grid_y + fa_t[..., 1] * sy_flow), dim=-1).unsqueeze(0)
-                grid_b = _t.stack((grid_x + fb_t[..., 0] * sx_flow, grid_y + fb_t[..., 1] * sy_flow), dim=-1).unsqueeze(0)
-                a_warp = _F.grid_sample(ha.movedim(-1, 0).unsqueeze(0), grid_a, mode="bilinear", padding_mode="border", align_corners=True).squeeze(0).movedim(0, -1)
-                b_warp = _F.grid_sample(cb.movedim(-1, 0).unsqueeze(0), grid_b, mode="bilinear", align_corners=True, padding_mode="border").squeeze(0).movedim(0, -1)
-            except Exception:
-                a_warp = ha
-                b_warp = cb
-
-        # 像素级残差防重影门控：对齐良好处平滑过渡，快速运动/遮挡残留处硬切向主权重一侧，彻底消除双影
-        res = (a_warp - b_warp).abs().mean(dim=-1, keepdim=True)
-        res_s = _F.avg_pool2d(res.movedim(-1, 0).unsqueeze(0), kernel_size=5, stride=1, padding=2).squeeze(0).movedim(0, -1)
-        ghost_gate = ((res_s - 0.045) / 0.075).clamp(0.0, 1.0)
-        w_hard = 0.0 if wi < 0.5 else 1.0
-        w_pix = (1.0 - ghost_gate) * wi + ghost_gate * w_hard
-        out_frames.append(((1.0 - w_pix) * a_warp + w_pix * b_warp).clamp(0.0, 1.0))
+        out_frames.append(_flow_warp_pair_blend(ha, cb, wi, ctx))
 
     return _t.stack(out_frames, dim=0)
+
+
+def _bridge_post_seam_cliff(head_f, vis_imgs, task=""):
+    """若重合区末尾到本段首可见帧仍存在断崖式景别/姿态跳变，自动对交界 6 帧执行 DIS 光流桥接柔化。"""
+    import torch as _t
+
+    if int(head_f.shape[0]) < 4 or int(vis_imgs.shape[0]) < 4:
+        return head_f, vis_imgs
+
+    n_probe = min(12, int(vis_imgs.shape[0]))
+    v_probe = vis_imgs[:n_probe].to(device=head_f.device, dtype=_t.float32)
+    cliff_mae = float((head_f[-1] - v_probe[0]).abs().mean().item())
+    if n_probe >= 2:
+        norm_diffs = [float((v_probe[i] - v_probe[i + 1]).abs().mean().item()) for i in range(n_probe - 1)]
+        norm_diffs.sort()
+        norm_mae = max(0.008, float(norm_diffs[len(norm_diffs) // 2]))
+    else:
+        norm_mae = 0.012
+
+    if cliff_mae <= max(0.032, 2.8 * norm_mae):
+        return head_f, vis_imgs
+
+    anchor_a = head_f[-4].float()
+    anchor_b = v_probe[3].float()
+    ctx = _init_flow_ctx(int(head_f.shape[1]), int(head_f.shape[2]), head_f.device)
+    ws6 = _smooth_w(6)
+    bridged = _t.stack([_flow_warp_pair_blend(anchor_a, anchor_b, float(w), ctx) for w in ws6], dim=0)
+    head_new = _t.cat((head_f[:-3], bridged[:3]), dim=0)
+    vis_tail = vis_imgs[3:]
+    vis_new = _t.cat((bridged[3:].to(device=vis_imgs.device, dtype=vis_imgs.dtype), vis_tail), dim=0) if int(vis_tail.shape[0]) > 0 else bridged[3:].to(device=vis_imgs.device, dtype=vis_imgs.dtype)
+    h3t_log(
+        task,
+        f"  【接缝过渡】检测到重合区末端断崖跳变（MAE={cliff_mae:.4f}，正常约 {norm_mae:.4f}），已自动执行 6 帧光流桥接柔化。",
+        _lg.WARNING,
+    )
+    return head_new, vis_new
 
 
 def _apply_head(held, images, audio, ov_imgs, ov_wf, fps, task=""):
@@ -420,7 +473,9 @@ def _apply_head(held, images, audio, ov_imgs, ov_wf, fps, task=""):
             b_list = [round(float(v), 4) for v in bias.tolist()]
             h3t_log(task, f"  【接缝过渡】已对齐光影/色温：gain={g_list}, bias={b_list}（后续 {decay_n} 帧缓慢衰减释放）。")
 
-        head_f = _ghost_free_flow_blend(held_f, cur_ov, ws, task=task).to(dtype=images.dtype)
+        head_f = _ghost_free_flow_blend(held_f, cur_ov, ws, task=task)
+        head_f, vis_imgs = _bridge_post_seam_cliff(head_f, vis_imgs, task=task)
+        head_f = head_f.to(dtype=images.dtype)
     else:
         mode = "restore"
         h3t_log(

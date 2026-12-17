@@ -504,6 +504,25 @@ def _prefix_token_weights(prefix_steps, seam_min, taper=_SEAM_TAPER_TOKENS):
     return tuple(weights)
 
 
+def _video_copy_prefix_weights(prefix_steps, shift=12.0):
+    """复制模式前缀时间步权重：前段硬锁 0.0 保基准一致，后段按 H3 时移余弦渐进释放到 1.0，避免交界断崖硬切。"""
+    n = int(prefix_steps)
+    if n < 1:
+        return ()
+    if n == 1:
+        return (0.0,)
+    release = min(6, max(1, (n + 1) // 2))
+    locked = max(1, n - release)
+    release = n - locked
+    weights = [0.0] * locked
+    sh = max(1.0, float(shift))
+    for k in range(1, release + 1):
+        u = 0.5 - 0.5 * math.cos(math.pi * float(k) / float(release + 1))
+        m = (sh * u) / (1.0 + (sh - 1.0) * u)
+        weights.append(max(0.0, min(1.0, float(m))))
+    return tuple(weights)
+
+
 def _audio_mask_values(total, start, end, soft_release):
     """音频遮罩（1=放开，0=锁死）：[start,end) 锁死；soft_release>0 时最后这么多个位置用余弦曲线渐变放开。"""
     total, start, end = int(total), max(0, int(start)), min(int(total), int(end))
@@ -915,15 +934,21 @@ class MiniMaxH3LatentPrefixCopy:
                 (target_video.shape[0], 1, target_video.shape[2], target_video.shape[3], target_video.shape[4]),
                 dtype=torch.float32, device=target_video.device,
             )
-        # 复制、以及没接模型的「引导」都整段锁死；接了模型的「引导」由采样时的补丁逐步放开/收紧。
+        # 复制：前段硬锁 0.0 + 后段时移余弦渐进释放；「引导」由采样时的补丁逐步放开/收紧。
         if dynamic:
             weights = torch.tensor(_prefix_token_weights(n_tokens, seam_min), dtype=torch.float32,
                                    device=target_video.device)
             video_mask[:, :, :n_tokens] = weights.view(1, 1, n_tokens, 1, 1)
+            mask_desc = "逐步放开"
         else:
-            video_mask[:, :, :n_tokens] = 0.0
+            w_pref = torch.tensor(_video_copy_prefix_weights(n_tokens), dtype=torch.float32,
+                                  device=target_video.device)
+            video_mask[:, :, :n_tokens] = video_mask[:, :, :n_tokens] * w_pref.view(1, 1, n_tokens, 1, 1)
+            rel_n = min(6, max(1, (int(n_tokens) + 1) // 2))
+            lock_n = max(1, int(n_tokens) - rel_n)
+            mask_desc = f"前 {lock_n} 个硬锁(0) + 后 {int(n_tokens) - lock_n} 个余弦渐进释放"
 
-        h3t_log(tk, f"  第 5 步·视频遮罩：前 {n_tokens} 个位置={'逐步放开' if dynamic else '全部锁死(0)'}，其余位置沿用{'收到的遮罩' if user_mask is not None else '全 1（重新生成）'}；遮罩形状 {h3t_shape(video_mask)}")
+        h3t_log(tk, f"  第 5 步·视频遮罩：前 {n_tokens} 个位置={mask_desc}，其余位置沿用{'收到的遮罩' if user_mask is not None else '全 1（重新生成）'}；遮罩形状 {h3t_shape(video_mask)}")
         # ---- 音频 ----
         _ensure_h3_audio_layout_contract()
         audio_tail, audio_steps, audio_index, audio_end_frame, audio_overhang = _audio_tail_and_anchor(
@@ -958,6 +983,15 @@ class MiniMaxH3LatentPrefixCopy:
             audio_note = f"音频关键帧：锚点 {audio_index:.4f}"
 
         h3t_log(tk, f"  第 6 步·音频：{audio_note}")
+        locked_cnt = max(1, int(n_tokens) - min(6, max(1, (int(n_tokens) + 1) // 2))) if not dynamic else 0
+        output_latent["_h3_prefix_lock"] = {
+            "n_tokens": int(n_tokens),
+            "locked_tokens": int(locked_cnt),
+            "had_user_video_mask": user_mask is not None,
+            "user_video_mask_head": (
+                user_mask[:, :, :n_tokens].detach().cpu().clone() if user_mask is not None else None
+            ),
+        }
         out_model = model
         if dynamic:
             out_model = _install_prefix_remask(model, n_tokens, sigmas, tuple(target_video.shape), seam_min)
@@ -988,8 +1022,13 @@ class MiniMaxH3LatentPrefixCopy:
         """
         video_mask, audio_mask = _extract_user_video_mask(latent, video.shape[2:])
         if video_mask is None:
+            if isinstance(latent, dict) and "_h3_prefix_lock" in latent:
+                out = dict(latent)
+                out.pop("_h3_prefix_lock", None)
+                return out
             return latent
         out = dict(latent)
+        out.pop("_h3_prefix_lock", None)
         video_mask = video_mask.to(device=video.device)
         if keep_audio_mask and not _audio_mask_trivial(audio_mask):
             out["noise_mask"] = comfy.nested_tensor.NestedTensor((video_mask, audio_mask))
@@ -1081,6 +1120,7 @@ class MiniMaxH3LatentSave:
         audio_cpu = audio.detach().to(device="cpu").contiguous()
         if ctx:
             _check_copy_kept(ctx, task, latent, video_cpu, kwargs.get("prompt"))
+        out_latent = _release_prefix_lock_for_downstream(latent, task)
         folder, filename, _counter, _subfolder, _prefix = folder_paths.get_save_image_path(
             filename_prefix, folder_paths.get_output_directory()
         )
@@ -1105,7 +1145,7 @@ class MiniMaxH3LatentSave:
         subfolder = "" if subfolder == "." else subfolder.replace(os.sep, "/")
         return {
             "ui": {"latents": [{"filename": os.path.basename(path), "subfolder": subfolder, "type": "output"}]},
-            "result": (path, latent),
+            "result": (path, out_latent),
         }
 
     @staticmethod
@@ -1134,6 +1174,76 @@ class MiniMaxH3LatentSave:
         h3t_log(task, f"第 {seg}/{ctx['total']} 段：潜空间已保存并登记 → {rel}")
 
 
+def _parse_av_noise_mask(mask):
+    """拆分 noise_mask 中的视频遮罩和音频遮罩（兼容 NestedTensor / 二元序列 / 单路张量）。"""
+    if mask is None:
+        return None, None
+    if isinstance(mask, (tuple, list)):
+        if len(mask) == 2:
+            return mask[0], mask[1]
+        if len(mask) == 1:
+            only = mask[0]
+            rank = getattr(only, "ndim", None)
+            if rank == 5:
+                return only, None
+            if rank == 4:
+                return None, only
+            raise ValueError("单项 noise_mask 无法根据维度判断属于视频还是音频。")
+        raise ValueError(f"H3 noise_mask 应为两路掩码，实际包含 {len(mask)} 项。")
+    if bool(getattr(mask, "is_nested", False)) and hasattr(mask, "unbind"):
+        masks = list(mask.unbind())
+        if len(masks) != 2:
+            raise ValueError(f"嵌套 noise_mask 应包含两路，实际为 {len(masks)} 路。")
+        return masks[0], masks[1]
+    rank = getattr(mask, "ndim", None)
+    if rank == 5:
+        return mask, None
+    if rank == 4:
+        return None, mask
+    raise ValueError(
+        "noise_mask 不是可识别的 H3 两路掩码，也不是单路 5D 视频/4D 音频掩码；"
+        f"实际维度：{rank}。为避免误传掩码，节点已停止。"
+    )
+
+
+def _release_prefix_lock_for_downstream(latent, task=""):
+    """在「H3 潜空间保存」向下游（二采）吐出潜空间前，仅解除前缀复制施加的时间前缀锁，完整保留空间遮罩与音频掩码。"""
+    if not isinstance(latent, dict):
+        return latent
+    out_latent = dict(latent)
+    meta = out_latent.pop("_h3_prefix_lock", None)
+    if not isinstance(meta, dict):
+        return out_latent
+
+    mask = out_latent.get("noise_mask")
+    if mask is None:
+        return out_latent
+
+    video_mask, audio_mask = _parse_av_noise_mask(mask)
+    if not meta.get("had_user_video_mask"):
+        new_v_mask = None
+    elif video_mask is not None and meta.get("user_video_mask_head") is not None:
+        new_v_mask = video_mask.clone()
+        uh = meta["user_video_mask_head"].to(device=new_v_mask.device, dtype=new_v_mask.dtype)
+        nt = min(int(new_v_mask.shape[2]), int(uh.shape[2]))
+        if nt > 0 and tuple(new_v_mask.shape[3:]) == tuple(uh.shape[3:]):
+            new_v_mask[:, :, :nt] = uh[:, :, :nt]
+    else:
+        new_v_mask = video_mask
+
+    if new_v_mask is not None and audio_mask is not None:
+        out_latent["noise_mask"] = comfy.nested_tensor.NestedTensor((new_v_mask, audio_mask))
+    elif new_v_mask is not None:
+        out_latent["noise_mask"] = new_v_mask
+    elif audio_mask is not None and not _audio_mask_trivial(audio_mask):
+        out_latent["noise_mask"] = audio_mask
+    else:
+        out_latent.pop("noise_mask", None)
+
+    h3t_log(task, "  已为下游二采自动解除视频前缀时间锁（保留空间遮罩与音频掩码）。")
+    return out_latent
+
+
 def _check_copy_kept(ctx, task, latent, video, prompt):
     """检查「复制」衔接到底有没有保住：采样完成后，把这一段开头 n 个潜空间时间位置和上一段最后 n 个位置逐个比较，写进日志。
     只记日志，不改任何东西；出任何问题都只写一行警告，不影响保存。"""
@@ -1160,6 +1270,12 @@ def _check_copy_kept(ctx, task, latent, video, prompt):
         scale = float(cur.std()) or 1.0
         per = [(float((a[:, :, i] - b[:, :, i]).abs().mean()) / scale) for i in range(n)]
         rest = float((cur[:, :, n:n + 1] - cur[:, :, n - 1:n]).abs().mean()) / scale if cur.shape[2] > n else float("nan")
+        meta_lock = latent.get("_h3_prefix_lock") if isinstance(latent, dict) else None
+        if isinstance(meta_lock, dict) and int(meta_lock.get("locked_tokens", 0)) > 0:
+            locked_n = min(n, int(meta_lock["locked_tokens"]))
+        else:
+            locked_n = n
+        worst_locked = max(per[:locked_n])
         worst = max(per)
         h3t_log(task, f"  【复制检查】第 {seg} 段：重叠 {ov} 帧 = {n} 个时间位置。拿采样完成后这一段开头 {n} 个位置，和第 {seg - 1} 段保存的最后 {n} 个位置比较"
                       f"（数值 = 平均差异 ÷ 这一段潜空间的整体幅度；0 = 完全一样，1 左右 = 毫不相关）：")
@@ -1176,15 +1292,22 @@ def _check_copy_kept(ctx, task, latent, video, prompt):
                 h3t_log(task, f"  【复制检查】遮罩读不出来：{exc}")
         else:
             h3t_log(task, "  【复制检查】保存时潜空间上没有遮罩（采样器输出时把遮罩去掉了，这本身不一定有问题）。")
-        if worst < 0.02:
-            verdict = "复制的内容完整保住了（采样没有改动这几个位置）。如果成片接缝仍然明显，问题在解码或合并，不在复制。"
-        elif worst < 0.2:
+        if locked_n < n:
+            soft_max = max(per[locked_n:])
+            h3t_log(task, f"  【复制检查】前 {locked_n} 个硬锁位置最大差异 {worst_locked:.3f}，后 {n - locked_n} 个缓冲释放位置最大差异 {soft_max:.3f}")
+        if worst_locked < 0.02:
+            if locked_n < n:
+                verdict = "锁定区完整保住了，后段缓冲释放区已平滑过渡。如果成片接缝仍然明显，请核查提示词是否发生景别/起势突变，或在合并过渡中检查。"
+            else:
+                verdict = "复制的内容完整保住了（采样没有改动这几个位置）。如果成片接缝仍然明显，问题在解码或合并，不在复制。"
+        elif worst_locked < 0.2:
             verdict = "复制的内容基本保住，有少量改动（可能是采样器按遮罩混合时的细微变化）。"
         else:
             verdict = "复制的内容在采样时被改掉了：这几个位置被重新生成，和上一段结尾不一样，所以接缝看起来像硬切。改动发生在「前缀复制」输出之后、「潜空间保存」之前（中间只有采样器）：锁定遮罩没有被采样器照着执行。复制节点送出去的内容是对的。"
-        h3t_log(task, f"  【复制检查】结论：最大差异 {worst:.3f} → {verdict}"
+        check_val = worst_locked if locked_n < n else worst
+        h3t_log(task, f"  【复制检查】结论：最大差异 {check_val:.3f} → {verdict}"
                       + (f"（参考：这一段第 {n} 和第 {n + 1} 个位置之间的正常变化约 {rest:.3f}）" if rest == rest else ""),
-                _lg.INFO if worst < 0.2 else _lg.WARNING)
+                _lg.INFO if check_val < 0.2 else _lg.WARNING)
     except Exception as exc:
         h3t_log(task, f"  【复制检查】检查时出错（不影响保存）：{exc}", _lg.WARNING)
 
@@ -1257,18 +1380,9 @@ class H3SeparateAVLatent:
             "required": {
                 "av_latent": (
                     "LATENT",
-                    {"tooltip": "连接 H3 原生联合音视频 Latent；支持本文件前缀复制节点输出。"},
+                    {"tooltip": "连接 H3 原生联合音视频 Latent；支持本文件前缀复制及潜空间保存节点输出。"},
                 )
-            },
-            "optional": {
-                "二采重绘前缀": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "默认开启：分离视频时清掉一采前缀的 0 锁死 noise_mask，让二采放大精修把第 2 段起前 22 帧一并重绘到高细节，彻底消除一采未收敛草稿导致的糊指/多指残留；若需强锁前缀可关闭。",
-                    },
-                )
-            },
+            }
         }
 
     RETURN_TYPES = ("LATENT", "LATENT")
@@ -1277,11 +1391,11 @@ class H3SeparateAVLatent:
     CATEGORY = CATEGORY
     DESCRIPTION = (
         "按 MiniMax H3 原生 NestedTensor 结构分离视频和音频；"
-        "默认在分离视频时清掉一采前缀锁定 noise_mask 以放行二采重绘，不伪造音频掩码。"
+        "单独的视频/音频 noise_mask 只传给各自流，不伪造音频掩码。"
     )
 
     @h3t_logged("H3 音视频latent分离")
-    def split(self, av_latent, 二采重绘前缀=True):
+    def split(self, av_latent, **_ignored):
         video, audio = _split_h3_latent(av_latent, "H3 联合潜空间")
 
         video_latent = dict(av_latent)
@@ -1291,45 +1405,11 @@ class H3SeparateAVLatent:
 
         # PrefixCopy emits a regular 5D video mask on the joint AV latent.
         # Never unbind it on the batch axis or duplicate it onto audio.
-        mask = av_latent.get("noise_mask")
-        video_mask = None
-        audio_mask = None
-
-        if mask is not None:
-            if isinstance(mask, (tuple, list)):
-                if len(mask) == 2:
-                    video_mask, audio_mask = mask
-                elif len(mask) == 1:
-                    only = mask[0]
-                    rank = getattr(only, "ndim", None)
-                    if rank == 5:
-                        video_mask = only
-                    elif rank == 4:
-                        audio_mask = only
-                    else:
-                        raise ValueError("单项 noise_mask 无法根据维度判断属于视频还是音频。")
-                else:
-                    raise ValueError(f"H3 noise_mask 应为两路掩码，实际包含 {len(mask)} 项。")
-            elif bool(getattr(mask, "is_nested", False)) and hasattr(mask, "unbind"):
-                masks = list(mask.unbind())
-                if len(masks) != 2:
-                    raise ValueError(f"嵌套 noise_mask 应包含两路，实际为 {len(masks)} 路。")
-                video_mask, audio_mask = masks
-            else:
-                rank = getattr(mask, "ndim", None)
-                if rank == 5:
-                    video_mask = mask
-                elif rank == 4:
-                    audio_mask = mask
-                else:
-                    raise ValueError(
-                        "noise_mask 不是可识别的 H3 两路掩码，也不是单路 5D 视频/4D 音频掩码；"
-                        f"实际维度：{rank}。为避免误传掩码，节点已停止。"
-                    )
+        video_mask, audio_mask = _parse_av_noise_mask(av_latent.get("noise_mask"))
 
         video_latent.pop("noise_mask", None)
         audio_latent.pop("noise_mask", None)
-        if video_mask is not None and not bool(二采重绘前缀):
+        if video_mask is not None:
             video_latent["noise_mask"] = video_mask
         if audio_mask is not None:
             audio_latent["noise_mask"] = audio_mask

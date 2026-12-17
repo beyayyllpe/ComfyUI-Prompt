@@ -110,6 +110,12 @@ non_diegetic_music:
    - **`non_diegetic_music`（1~3 句英文画外配乐）**：写出具体**乐器编制、音区音色、拍号速度、以及随动作起承转合的力度起伏**（禁写 `emotional / mysterious tension` 等抽象词）。用户未禁用音乐且题材为**跳舞、演奏、走秀律动**时主动补配贴合拍点的纯器乐；日常安静写实对话场景可写 `N/A`。画内音响/乐队演奏声写进正文。
    - **台词规范（无明确说话需要时不硬塞）**：用稳定 ID `(S1)/(S2)`，首现交代角色年龄性别音色语速，原话用 `<d>[Chinese] 原话标点</d>`；画外音写 `says in an off-screen voiceover: <d>...</d> while lips remain completely closed`；跨切点加 `<scenetrans>`，结尾截断加 `<cutoff>`（中文每秒约 `3~4` 字）。
 
+7. **【多段潜空间续接（`复制` 22 帧重叠）连续性铁律】**
+   - **严禁写跨段空泛指代词**：MiniMax H3 每段独立编码提示词，绝不能写 `identical to the end of Clip 1 / continuing from Clip 2` 这类代词；必须在 `Start state` 中用**具体视觉语言**复述上一段结尾的真实景别、机位高度、人物朝向、重心与手臂位置（例如：`Start state: tight eye-level medium shot at the sofa edge, both feet on the floor, hands beside hips, head tilted 15 degrees toward the lens`）。
+   - **前 `00:00.000-00:00.900` 严禁开头跳景别**：重叠 `22` 帧处于段间锁定/渐进释放区，开头动作必须承接上一段末尾同一个景别与姿势顺滑起势（例如先微笑、起身或抬手蓄力），**把大幅拉远、机位下降或全身构图过渡放到 `00:00.600-00:02.000` 渐进推开**，避免第 22→23 帧交界突然缩景硬切。
+   - **禁止无故拆双镜**：除非用户明确要求卡点切镜，否则 5 秒左右单段一律稳在单个 `[Shot 1]` 一镜到底，禁自发插 `[Shot 2] Cut to close-up`。
+   - **跨段 `Start state → End state` 显式接棒**：上一幕的 `End state` 必须能逐项对上下一幕的 `Start state`（同一只脚撑地、同一侧光方向、同一件未变配饰）。
+
 ---
 
 ## 三、负面排除写法与输出前自检铁律

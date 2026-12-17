@@ -34,10 +34,10 @@
 | :--- | :--- | :--- |
 | H3 多段输入 | `H3MultiSegmentInput` | 集成时间轴面板（上限 20 段），支持 **参考生视频 / 首尾帧视频 / 视频编辑**；按模式动态输出规范端口类型、`@` 呼出素材库、AI 一键拆段、`输出第几段=0` 自动全段入队及第 2 段起前 12 帧禁区防呆。 |
 | H3 批量添加引导 | `H3BatchAddGuide` | 按 `17k+5` 像素帧网格（`copy/guide` 向下对齐、`image_guide` 向上对齐 `17m`）批量写入本段帧级引导图与参考视频引导，按目标 `latent` 实际尺寸裁切。 |
-| H3 潜空间前缀复制 | `MiniMaxH3LatentPrefixCopy` | 读取上一段潜空间做 `复制 / 引导 / 图片引导 / 硬切` 及音视频 `noise_mask` 前缀锁定，仅清理完全落在锁区内的冲突锚点，保留跨段整段视频引导。 |
-| H3 潜空间保存 | `MiniMaxH3LatentSave` | 将当前段潜空间与对齐校验状态写入 `output/h3_latent_chain/` 并登记 `output/h3_tasks/<task>.json`。 |
-| H3 音视频latent分离 | `H3SeparateAVLatent` | 将 H3 `NestedTensor` 联合潜空间拆分为独立视频潜空间 `[B,24,T,H,W]` 与音频潜空间 `[B,32,2,L]`；默认开启 `二采重绘前缀` 清空视频前缀 `noise_mask` 以放行二采对前 22 帧的重绘精修（保留音频掩码）。 |
-| H3 视频合并 | `H3VideoMerge` | 裁除段间重叠帧，默认开启 `接缝过渡` 做自动光影/色温对齐 + DIS 双向光流对齐与像素级防重影门控融合（差异过大时自动收紧切缝）；合成 `output/video/` 成片并内嵌 `prompt`/`workflow` 元数据。 |
+| H3 潜空间前缀复制 | `MiniMaxH3LatentPrefixCopy` | 读取上一段潜空间做 `复制 / 引导 / 图片引导 / 硬切` 及音视频 `noise_mask` 前缀锁定（`复制` 采用前段硬锁 0 + 后段 H3 时移余弦渐进释放消除交界断崖），仅清理完全落在锁区内的冲突锚点，保留跨段整段视频引导。 |
+| H3 潜空间保存 | `MiniMaxH3LatentSave` | 将当前段潜空间与对齐校验状态写入 `output/h3_latent_chain/` 并登记 `output/h3_tasks/<task>.json`；随后在传给下游的 `latent` 上自动解除前缀时间锁（完整保留 SAM3/MVEx 空间遮罩与音频掩码），放行二采精修。 |
+| H3 音视频latent分离 | `H3SeparateAVLatent` | 将 H3 `NestedTensor` 联合潜空间拆分为独立视频潜空间 `[B,24,T,H,W]` 与音频潜空间 `[B,32,2,L]`（按各自流保留 `noise_mask`）。 |
+| H3 视频合并 | `H3VideoMerge` | 裁除段间重叠帧，默认开启 `接缝过渡` 做自动光影/色温对齐 + DIS 双向光流中点对齐与连续防重影融合（末端仍有断崖跳变时自动执行 6 帧光流桥接）；合成 `output/video/` 成片并内嵌 `prompt`/`workflow` 元数据。 |
 | H3 释放内存 | `H3FreeMemory` | 节点串联透传，按开关卸载模型、清理显存缓存、`gc.collect` 与 Linux `malloc_trim`。 |
 
 ### 3. 无 SAM3 人脸精修与贴回工具
