@@ -295,13 +295,49 @@ def _init_flow_ctx(h, w, device):
     }
 
 
-def _flow_warp_pair_blend(ha, cb, wi, ctx):
-    """用 DIS 双向光流将两帧向 wi 时刻对齐，并做连续陡峭 smoothstep 防重影混合。"""
+def _forward_splat_mid_flow(flow_ab, flow_ba, wi, cv2, np):
+    """双向光流前向投射 + 高斯归一化卷积填洞，避免大位移下中点流场衰减与空洞撕裂。"""
+    fh, fw = flow_ab.shape[:2]
+    yy, xx = np.mgrid[0:fh, 0:fw].astype(np.float32)
+
+    mx_a = np.rint(xx + wi * flow_ab[..., 0]).astype(np.int32)
+    my_a = np.rint(yy + wi * flow_ab[..., 1]).astype(np.int32)
+    va = (mx_a >= 0) & (mx_a < fw) & (my_a >= 0) & (my_a < fh)
+
+    mx_b = np.rint(xx + (1.0 - wi) * flow_ba[..., 0]).astype(np.int32)
+    my_b = np.rint(yy + (1.0 - wi) * flow_ba[..., 1]).astype(np.int32)
+    vb = (mx_b >= 0) & (mx_b < fw) & (my_b >= 0) & (my_b < fh)
+
+    acc_u = np.zeros((fh, fw), dtype=np.float32)
+    acc_v = np.zeros((fh, fw), dtype=np.float32)
+    acc_w = np.zeros((fh, fw), dtype=np.float32)
+    wa = float(max(0.15, 1.0 - wi))
+    wb = float(max(0.15, wi))
+    np.add.at(acc_u, (my_a[va], mx_a[va]), flow_ab[..., 0][va] * wa)
+    np.add.at(acc_v, (my_a[va], mx_a[va]), flow_ab[..., 1][va] * wa)
+    np.add.at(acc_w, (my_a[va], mx_a[va]), wa)
+    np.add.at(acc_u, (my_b[vb], mx_b[vb]), -flow_ba[..., 0][vb] * wb)
+    np.add.at(acc_v, (my_b[vb], mx_b[vb]), -flow_ba[..., 1][vb] * wb)
+    np.add.at(acc_w, (my_b[vb], mx_b[vb]), wb)
+
+    acc_u_s = cv2.GaussianBlur(acc_u, (9, 9), 2.2)
+    acc_v_s = cv2.GaussianBlur(acc_v, (9, 9), 2.2)
+    acc_w_s = cv2.GaussianBlur(acc_w, (9, 9), 2.2)
+    fallback = 0.5 * (flow_ab - flow_ba)
+    valid = acc_w_s > 1e-4
+    mid_u = np.where(valid, acc_u_s / np.maximum(acc_w_s, 1e-4), fallback[..., 0])
+    mid_v = np.where(valid, acc_v_s / np.maximum(acc_w_s, 1e-4), fallback[..., 1])
+    return np.stack((mid_u, mid_v), axis=-1)
+
+
+def _compute_flow_warped_pair(ha, cb, wi, ctx):
+    """计算双向 DIS 光流前向投射并对齐到 wi 时刻的两帧，同时返回对齐前后的 MAE。"""
     import torch as _t
     import torch.nn.functional as _F
 
     a_warp = ha
     b_warp = cb
+    raw_err = float((ha - cb).abs().mean().item())
     if ctx["use_flow"]:
         try:
             cv2, np, dis = ctx["cv2"], ctx["np"], ctx["dis"]
@@ -313,7 +349,7 @@ def _flow_warp_pair_blend(ha, cb, wi, ctx):
 
             flow_ab = dis.calc(ga, gb, None)
             flow_ba = dis.calc(gb, ga, None)
-            flow_mid = cv2.GaussianBlur(0.5 * (flow_ab - flow_ba), (5, 5), 1.2)
+            flow_mid = _forward_splat_mid_flow(flow_ab, flow_ba, wi, cv2, np)
             step_a = -wi * flow_mid
             step_b = (1.0 - wi) * flow_mid
 
@@ -331,11 +367,39 @@ def _flow_warp_pair_blend(ha, cb, wi, ctx):
             a_warp = ha
             b_warp = cb
 
-    # 连续陡峭 smoothstep 门控：未对齐处平滑压缩半透明重影时长，同时彻底消除 0/1 二值硬跳
+    warp_err = float((a_warp - b_warp).abs().mean().item())
+    return a_warp, b_warp, raw_err, warp_err
+
+
+def _flow_warp_pair_blend(ha, cb, wi, ctx):
+    """用 DIS 双向光流前向投射将两帧向 wi 时刻对齐，带自检退避与宽羽化 smoothstep 防重影混合。"""
+    import torch.nn.functional as _F
+
+    a_warp, b_warp, raw_err, warp_err = _compute_flow_warped_pair(ha, cb, wi, ctx)
+    if ctx["use_flow"] and (warp_err > 0.045 or warp_err > raw_err * 0.88):
+        alpha_abs = (0.055 - warp_err) / 0.020
+        alpha_ratio = (1.0 - warp_err / max(raw_err, 1e-6)) / 0.12
+        alpha_flow = max(0.0, min(1.0, min(alpha_abs, alpha_ratio)))
+        if alpha_flow <= 0.01:
+            a_warp = ha
+            b_warp = cb
+        else:
+            a_warp = ha + alpha_flow * (a_warp - ha)
+            b_warp = cb + alpha_flow * (b_warp - cb)
+
+    # 宽羽化空间平滑（缩略图 21x21 ≈ 原图 110px）+ 温和连续 smoothstep，彻底消灭碎裂与中点单帧跳变
     res = (a_warp - b_warp).abs().mean(dim=-1, keepdim=True)
-    res_s = _F.avg_pool2d(res.movedim(-1, 0).unsqueeze(0), kernel_size=5, stride=1, padding=2).squeeze(0).movedim(0, -1)
+    if ctx["use_flow"]:
+        np, cv2 = ctx["np"], ctx["cv2"]
+        res_np = res.squeeze(-1).detach().cpu().numpy().astype(np.float32)
+        res_sm = cv2.resize(res_np, (ctx["fw"], ctx["fh"]), interpolation=cv2.INTER_AREA)
+        res_blur = cv2.GaussianBlur(res_sm, (21, 21), 5.0)
+        res_full = cv2.resize(res_blur, (ctx["w"], ctx["h"]), interpolation=cv2.INTER_LINEAR)
+        res_s = ha.new_tensor(res_full).unsqueeze(-1)
+    else:
+        res_s = _F.avg_pool2d(res.movedim(-1, 0).unsqueeze(0), kernel_size=21, stride=1, padding=10).squeeze(0).movedim(0, -1)
     ghost_gate = ((res_s - 0.045) / 0.075).clamp(0.0, 1.0)
-    u_s = max(0.0, min(1.0, (wi - 0.5) * 2.6 + 0.5))
+    u_s = max(0.0, min(1.0, (wi - 0.5) * 1.55 + 0.5))
     w_steep = u_s * u_s * (3.0 - 2.0 * u_s)
     w_pix = (1.0 - ghost_gate) * wi + ghost_gate * w_steep
     return ((1.0 - w_pix) * a_warp + w_pix * b_warp).clamp(0.0, 1.0)
@@ -381,8 +445,17 @@ def _ghost_free_flow_blend(held_f, cur_ov, ws, task=""):
     return _t.stack(out_frames, dim=0)
 
 
+def _patch_max_diff(f0, f1):
+    """计算 16x16 区块（约对应 2K 原图 104x104 人脸/手部尺度）的最大帧间均值差。"""
+    import torch.nn.functional as _F
+
+    a_s = _F.interpolate(f0.movedim(-1, 0).unsqueeze(0), size=(176, 320), mode="area").squeeze(0).movedim(0, -1)
+    b_s = _F.interpolate(f1.movedim(-1, 0).unsqueeze(0), size=(176, 320), mode="area").squeeze(0).movedim(0, -1)
+    return float((a_s - b_s).abs().reshape(11, 16, 20, 16, 3).mean(dim=(1, 3, 4)).max().item())
+
+
 def _bridge_post_seam_cliff(head_f, vis_imgs, task=""):
-    """若重合区末尾到本段首可见帧仍存在断崖式景别/姿态跳变，自动对交界 6 帧执行 DIS 光流桥接柔化。"""
+    """若重合区末尾到本段首可见帧存在全局或局部块断崖跳变，自动对交界最多 14 帧执行前向投射光流桥接柔化。"""
     import torch as _t
 
     if int(head_f.shape[0]) < 4 or int(vis_imgs.shape[0]) < 4:
@@ -391,30 +464,352 @@ def _bridge_post_seam_cliff(head_f, vis_imgs, task=""):
     n_probe = min(12, int(vis_imgs.shape[0]))
     v_probe = vis_imgs[:n_probe].to(device=head_f.device, dtype=_t.float32)
     cliff_mae = float((head_f[-1] - v_probe[0]).abs().mean().item())
+    patch_cliff = _patch_max_diff(head_f[-1], v_probe[0])
     if n_probe >= 2:
-        norm_diffs = [float((v_probe[i] - v_probe[i + 1]).abs().mean().item()) for i in range(n_probe - 1)]
-        norm_diffs.sort()
+        norm_diffs = sorted(float((v_probe[i] - v_probe[i + 1]).abs().mean().item()) for i in range(n_probe - 1))
+        norm_patches = sorted(_patch_max_diff(v_probe[i], v_probe[i + 1]) for i in range(n_probe - 1))
         norm_mae = max(0.008, float(norm_diffs[len(norm_diffs) // 2]))
+        norm_patch = max(0.015, float(norm_patches[len(norm_patches) // 2]))
     else:
         norm_mae = 0.012
+        norm_patch = 0.024
 
-    if cliff_mae <= max(0.032, 2.8 * norm_mae):
+    if cliff_mae <= max(0.024, 2.2 * norm_mae) and patch_cliff <= max(0.048, 2.2 * norm_patch):
         return head_f, vis_imgs
 
-    anchor_a = head_f[-4].float()
-    anchor_b = v_probe[3].float()
+    half_w = min(7, int(head_f.shape[0]) - 1, int(vis_imgs.shape[0]) - 1)
+    anchor_a = head_f[-(half_w + 1)].float()
+    anchor_b = vis_imgs[half_w].to(device=head_f.device, dtype=_t.float32)
     ctx = _init_flow_ctx(int(head_f.shape[1]), int(head_f.shape[2]), head_f.device)
-    ws6 = _smooth_w(6)
-    bridged = _t.stack([_flow_warp_pair_blend(anchor_a, anchor_b, float(w), ctx) for w in ws6], dim=0)
-    head_new = _t.cat((head_f[:-3], bridged[:3]), dim=0)
-    vis_tail = vis_imgs[3:]
-    vis_new = _t.cat((bridged[3:].to(device=vis_imgs.device, dtype=vis_imgs.dtype), vis_tail), dim=0) if int(vis_tail.shape[0]) > 0 else bridged[3:].to(device=vis_imgs.device, dtype=vis_imgs.dtype)
+    _, _, raw_mid, warp_mid = _compute_flow_warped_pair(anchor_a, anchor_b, 0.5, ctx)
+
+    if ctx["use_flow"] and warp_mid < 0.042 and warp_mid < 0.72 * raw_mid:
+        ws_b = _smooth_w(2 * half_w)
+        bridged = _t.stack([_flow_warp_pair_blend(anchor_a, anchor_b, float(w), ctx) for w in ws_b], dim=0)
+        head_new = _t.cat((head_f[:-half_w], bridged[:half_w]), dim=0)
+        vis_tail = vis_imgs[half_w:]
+        b_right = bridged[half_w:].to(device=vis_imgs.device, dtype=vis_imgs.dtype)
+        vis_new = _t.cat((b_right, vis_tail), dim=0) if int(vis_tail.shape[0]) > 0 else b_right
+        h3t_log(
+            task,
+            f"  【接缝过渡】检测到重合区末端断崖跳变（全局MAE={cliff_mae:.4f}，局部块={patch_cliff:.4f}，"
+            f"中点对齐={warp_mid:.4f}/{raw_mid:.4f}），已自动执行 {2 * half_w} 帧前向光流桥接柔化。",
+            _lg.WARNING,
+        )
+        return head_new, vis_new
+
+    # 不可对齐大跨度转场：背景差值门控柔化（同色静止背景柔滑衔接，位移前景/壁画 100% 零重影）
+    import math as _math
+    import torch.nn.functional as _F
+
+    h_last = head_f[-1].float()
+    v0 = v_probe[0]
+    h_img, w_img = int(h_last.shape[0]), int(h_last.shape[1])
+    bh = max(1, int(round(h_img * 0.16)))
+    bw = max(1, int(round(w_img * 0.12)))
+    border_mask = _t.zeros((h_img, w_img), device=h_last.device, dtype=_t.bool)
+    border_mask[:bh, :] = True
+    border_mask[:, :bw] = True
+    border_mask[:, w_img - bw:] = True
+    valid_border = (
+        border_mask
+        & (h_last[..., :3].mean(dim=-1) > 0.10)
+        & (v0[..., :3].mean(dim=-1) > 0.10)
+        & ((h_last[..., :3] - v0[..., :3]).abs().mean(dim=-1) < 0.18)
+    )
+    use_mask = valid_border if int(valid_border.sum().item()) >= 100 else border_mask
+    m_a = h_last[..., :3][use_mask].mean(dim=0)
+    m_b = v0[..., :3][use_mask].mean(dim=0)
+    g_edge = ((m_a + 0.06) / (m_b + 0.06)).clamp(0.84, 1.20)
+
+    m_len = min(36, int(vis_imgs.shape[0]))
+    vis_head = vis_imgs[:m_len].clone()
+    for t in range(m_len):
+        decay = 0.5 * (1.0 + _math.cos(_math.pi * t / max(1, m_len)))
+        g_t = (1.0 + (g_edge - 1.0) * decay).to(device=vis_head.device, dtype=_t.float32).view(1, 1, 3)
+        vis_head[t, ..., :3] = (vis_head[t, ..., :3].float() * g_t + 0.06 * (g_t - 1.0)).clamp_(0.0, 1.0).to(dtype=vis_head.dtype)
+
+    v0_adj = vis_head[0].to(device=head_f.device, dtype=_t.float32)
+    diff_raw = (h_last[..., :3] - v0_adj[..., :3]).abs().mean(dim=-1, keepdim=True)
+    diff_ab = _F.avg_pool2d(diff_raw.movedim(-1, 0).unsqueeze(0), kernel_size=21, stride=1, padding=10).squeeze(0).movedim(0, -1)
+    bg_compat = ((0.055 - diff_ab) / 0.035).clamp(0.0, 1.0)
+    w_blend = 0.32 * bg_compat
+
+    head_new = head_f.clone()
+    head_new[-1, ..., :3] = ((1.0 - w_blend) * h_last[..., :3] + w_blend * v0_adj[..., :3]).clamp(0.0, 1.0).to(dtype=head_f.dtype)
+    w_vis = w_blend.to(device=vis_head.device, dtype=_t.float32)
+    vis_head[0, ..., :3] = (w_vis * h_last[..., :3].to(device=vis_head.device) + (1.0 - w_vis) * v0_adj[..., :3].to(device=vis_head.device)).clamp(0.0, 1.0).to(dtype=vis_head.dtype)
+    vis_tail = vis_imgs[m_len:]
+    vis_new = _t.cat((vis_head, vis_tail), dim=0) if int(vis_tail.shape[0]) > 0 else vis_head
     h3t_log(
         task,
-        f"  【接缝过渡】检测到重合区末端断崖跳变（MAE={cliff_mae:.4f}，正常约 {norm_mae:.4f}），已自动执行 6 帧光流桥接柔化。",
+        f"  【接缝过渡】检测到不可对齐断崖跳变（全局MAE={cliff_mae:.4f}，局部块={patch_cliff:.4f}，"
+        f"中点对齐={warp_mid:.4f}/{raw_mid:.4f}），已执行外围稳光渐变 + 背景差值门控柔切（前景零重影）。",
         _lg.WARNING,
     )
     return head_new, vis_new
+
+
+def _build_thumbs(images, tw=192, th=108):
+    """快速分批下采样生成缩略图序列 [N, th, tw, 3] numpy float32，避免大内存复制。"""
+    import torch as _t
+    import torch.nn.functional as _F
+    import numpy as _np
+
+    n = int(images.shape[0])
+    out = []
+    for s in range(0, n, 16):
+        chunk = images[s : min(n, s + 16), ..., :3].float().movedim(-1, 1)
+        sm = _F.interpolate(chunk, size=(th, tw), mode="area").movedim(1, -1).detach().cpu().numpy()
+        out.append(sm)
+    return _np.concatenate(out, axis=0)
+
+
+def _compute_deflicker_corr_grid(thumbs, fps=24.0):
+    """基于缩略图序列 [N, 108, 190, 3] 求解 6×10 空间-时间对数照明修正网格（剔除纯黑暗部与过曝稀释）。"""
+    import cv2
+    import numpy as np
+
+    n, th, tw, _ = thumbs.shape
+    gh, gw = 6, 10
+    ch_sz, cw_sz = th // gh, tw // gw
+    if n < 6:
+        z_grid = np.zeros((n, gh, gw, 3), dtype=np.float32)
+        return z_grid, 0.0, 0, 0, [False] * n, np.zeros((n, gh, gw), dtype=np.float32), np.zeros_like(thumbs)
+
+    lps = np.stack([cv2.GaussianBlur(thumbs[i], (15, 15), 4.0) for i in range(n)], axis=0)
+    hps = thumbs - lps
+
+    cut_flags = [False] * n
+    grid_dlogs = np.zeros((n, gh, gw, 3), dtype=np.float32)
+    raw_bg_steps = np.zeros(n, dtype=np.float32)
+    valid_masks = np.zeros((n, gh, gw), dtype=np.float32)
+
+    for t in range(1, n):
+        f0, f1 = thumbs[t - 1], thumbs[t]
+        med = np.median(f1 - f0, axis=(0, 1))
+        hp_d = np.abs(hps[t] - hps[t - 1]).mean(axis=-1)
+        res_d = np.abs((f1 - f0) - med).mean(axis=-1)
+        luma0 = f0.mean(axis=-1)
+        luma1 = f1.mean(axis=-1)
+        mid_tone = (luma0 > 0.10) & (luma1 > 0.10) & (f0.max(axis=-1) < 0.96) & (f1.max(axis=-1) < 0.96)
+        static_m = mid_tone & (hp_d < 0.011) & ((res_d < 0.022) | ((hp_d < 0.006) & (res_d < 0.050)))
+        s_frac = float(static_m.mean())
+
+        a_z = f0.reshape(-1) - float(f0.mean())
+        b_z = f1.reshape(-1) - float(f1.mean())
+        pcorr = float((a_z * b_z).sum() / (np.linalg.norm(a_z) * np.linalg.norm(b_z) + 1e-8))
+
+        if s_frac < 0.20 or pcorr < 0.78:
+            cut_flags[t] = True
+            continue
+
+        m0_all = f0[static_m].mean(axis=0)
+        m1_all = f1[static_m].mean(axis=0)
+        g_dlog = np.log((m1_all + 0.06) / (m0_all + 0.06))
+
+        sm_grid = static_m.reshape(gh, ch_sz, gw, cw_sz)
+        cell_valid = (sm_grid.mean(axis=(1, 3)) >= 0.25).astype(np.float32)
+        valid_masks[t] = cell_valid
+        w_sm = sm_grid[:, :, :, :, None].astype(np.float32)
+        cnt_pix = np.maximum(w_sm.sum(axis=(1, 3)), 1.0)
+        f0_g = f0.reshape(gh, ch_sz, gw, cw_sz, 3)
+        f1_g = f1.reshape(gh, ch_sz, gw, cw_sz, 3)
+        m0_cell = (f0_g * w_sm).sum(axis=(1, 3)) / cnt_pix
+        m1_cell = (f1_g * w_sm).sum(axis=(1, 3)) / cnt_pix
+        dlog_cell = np.log((m1_cell + 0.06) / (m0_cell + 0.06))
+
+        raw_cell_step = float((np.abs(m1_cell - m0_cell).max(axis=-1) * cell_valid).max())
+        raw_bg_steps[t] = max(float(np.abs(m1_all - m0_all).max()), raw_cell_step)
+
+        num = cv2.GaussianBlur(dlog_cell * cell_valid[..., None], (5, 5), 1.4)
+        den = cv2.GaussianBlur(cell_valid, (5, 5), 1.4)
+        filled = np.where(den[..., None] > 1e-4, num / np.maximum(den[..., None], 1e-4), g_dlog[None, None, :])
+        merged_grid = np.where(cell_valid[..., None] > 0.5, dlog_cell, filled).astype(np.float32)
+        grid_dlogs[t] = cv2.GaussianBlur(merged_grid, (3, 3), 0.36)
+
+    cuts = [0] + [i for i in range(1, n) if cut_flags[i]] + [n]
+    sigma_f = max(4.0, min(14.0, 0.42 * float(fps)))
+    rad = int(round(3.0 * sigma_f))
+    kx = np.arange(-rad, rad + 1, dtype=np.float32)
+    kern = np.exp(-0.5 * (kx / sigma_f) ** 2)
+    kern /= kern.sum()
+
+    corr_grid = np.zeros((n, gh, gw, 3), dtype=np.float32)
+    for ci in range(len(cuts) - 1):
+        s, e = cuts[ci], cuts[ci + 1]
+        if e - s < 4:
+            continue
+        seg_d = grid_dlogs[s:e].copy()
+        seg_d[0] = 0.0
+        traj = np.cumsum(seg_d, axis=0)
+        smooth = np.empty_like(traj)
+        for gy in range(gh):
+            for gx in range(gw):
+                for ch in range(3):
+                    padded = np.pad(traj[:, gy, gx, ch], (rad, rad), mode="edge")
+                    smooth[:, gy, gx, ch] = np.convolve(padded, kern, mode="valid")
+        corr_grid[s:e] = np.clip(smooth - traj, -0.14, 0.14)
+
+    max_step = float(raw_bg_steps.max()) if n > 1 else 0.0
+    n_flashes = int((raw_bg_steps > 0.0065).sum())
+    return corr_grid, max_step, n_flashes, len(cuts) - 1, cut_flags, valid_masks, hps
+
+
+def _apply_deflicker_corr_grid(images, corr_grid, inplace=False):
+    """将 [N, gh, gw, 3] 对数照明修正网格按帧双三次上采样并应用到图像序列。"""
+    import torch as _t
+    import torch.nn.functional as _F
+    import numpy as np
+
+    n = int(images.shape[0])
+    h_full, w_full = int(images.shape[1]), int(images.shape[2])
+    out = images if inplace else images.clone()
+    for t in range(n):
+        c_t = corr_grid[t]
+        if float(np.abs(c_t).max()) <= 1e-4:
+            continue
+        c_grid_t = _t.from_numpy(c_t).to(device=out.device, dtype=_t.float32).movedim(-1, 0).unsqueeze(0)
+        c_up = _F.interpolate(c_grid_t, size=(h_full, w_full), mode="bicubic", align_corners=False).squeeze(0).movedim(0, -1)
+        g_t = _t.exp(c_up)
+        out[t, ..., :3] = (out[t, ..., :3].float() * g_t + 0.06 * (g_t - 1.0)).clamp_(0.0, 1.0).to(dtype=out.dtype)
+    return out
+
+
+def _deflicker_segment_lighting(images, fps=24.0, task="", inplace=False):
+    """段内静态背景自动稳光滤波器：6×10 二维空间-时间照明网格锁定中灰静止背景并按切镜断开，滤除 H3 17 帧时间分块与 256px 空间分块叠加引起的局部曝光阶跃。"""
+    import numpy as np
+
+    n = int(images.shape[0])
+    if n < 6:
+        return images
+    try:
+        import cv2  # noqa: F401
+    except Exception:
+        return images
+
+    gh, gw = 6, 10
+    tw, th = 190, 108
+    ch_sz, cw_sz = th // gh, tw // gw
+    thumbs = _build_thumbs(images, tw=tw, th=th)
+    corr_grid, max_step, n_flashes, n_cuts, cut_flags, valid_masks, hps = _compute_deflicker_corr_grid(thumbs, fps=fps)
+    max_corr = float(np.abs(corr_grid).max()) if corr_grid.size else 0.0
+    if max_step < 0.005 or max_corr < 0.006:
+        return images
+
+    out = _apply_deflicker_corr_grid(images, corr_grid, inplace=inplace)
+    after_thumbs = _build_thumbs(out, tw=tw, th=th)
+    after_max = 0.0
+    for t in range(1, n):
+        if cut_flags[t]:
+            continue
+        f0, f1 = thumbs[t - 1], thumbs[t]
+        med = np.median(f1 - f0, axis=(0, 1))
+        hp_d = np.abs(hps[t] - hps[t - 1]).mean(axis=-1)
+        res_d = np.abs((f1 - f0) - med).mean(axis=-1)
+        mid_tone = (f0.mean(axis=-1) > 0.10) & (f1.mean(axis=-1) > 0.10) & (f0.max(axis=-1) < 0.96) & (f1.max(axis=-1) < 0.96)
+        sm = mid_tone & (hp_d < 0.011) & ((res_d < 0.022) | ((hp_d < 0.006) & (res_d < 0.050)))
+        if float(sm.mean()) >= 0.20:
+            a0, a1 = after_thumbs[t - 1], after_thumbs[t]
+            after_max = max(after_max, float(np.abs(a1[sm].mean(axis=0) - a0[sm].mean(axis=0)).max()))
+            w_sm = sm.reshape(gh, ch_sz, gw, cw_sz)[:, :, :, :, None].astype(np.float32)
+            cnt_pix = np.maximum(w_sm.sum(axis=(1, 3)), 1.0)
+            m0_a = (a0.reshape(gh, ch_sz, gw, cw_sz, 3) * w_sm).sum(axis=(1, 3)) / cnt_pix
+            m1_a = (a1.reshape(gh, ch_sz, gw, cw_sz, 3) * w_sm).sum(axis=(1, 3)) / cnt_pix
+            after_max = max(after_max, float((np.abs(m1_a - m0_a).max(axis=-1) * valid_masks[t]).max()))
+    h3t_log(
+        task,
+        f"  【段内稳光·2D网格】已自动滤除 {max(1, n_flashes)} 处同镜背景光线阶跃（最大单帧局部背景跳变 {max_step:.4f} → {after_max:.4f}，独立镜头区间={n_cuts}）。",
+    )
+    return out
+
+
+def _audit_bg_steps_from_thumbs(thumbs):
+    """基于 [N, 176, 320, 3] 缩略图计算每帧过渡的同镜静态背景光变步进（全局 + 局部时序突刺门控，排除连续移动投影误报）。"""
+    import cv2
+    import numpy as np
+
+    n = int(thumbs.shape[0])
+    if n < 2:
+        return np.zeros(0, dtype=np.float32)
+
+    lps = np.stack([cv2.GaussianBlur(thumbs[i], (15, 15), 4.0) for i in range(n)], axis=0)
+    hps = thumbs - lps
+    g_steps = np.zeros(n - 1, dtype=np.float32)
+    cell_steps = np.zeros((n - 1, 4, 8), dtype=np.float32)
+    cell_valid = np.zeros((n - 1, 4, 8), dtype=bool)
+
+    for t in range(n - 1):
+        f0, f1 = thumbs[t], thumbs[t + 1]
+        med = np.median(f1 - f0, axis=(0, 1))
+        luma0 = f0.mean(axis=-1)
+        luma1 = f1.mean(axis=-1)
+        sm = (
+            (luma0 > 0.10)
+            & (luma1 > 0.10)
+            & (np.abs(hps[t + 1] - hps[t]).mean(axis=-1) < 0.010)
+            & (np.abs((f1 - f0) - med).mean(axis=-1) < 0.022)
+        )
+        if float(sm.mean()) > 0.25:
+            a_z = f0.reshape(-1) - float(f0.mean())
+            b_z = f1.reshape(-1) - float(f1.mean())
+            pcorr = float((a_z * b_z).sum() / (np.linalg.norm(a_z) * np.linalg.norm(b_z) + 1e-8))
+            if pcorr > 0.80:
+                g_steps[t] = float(np.abs(f1[sm].mean(axis=0) - f0[sm].mean(axis=0)).max())
+                w_sm = sm.reshape(4, 44, 8, 40)[:, :, :, :, None].astype(np.float32)
+                cnt_c = w_sm.sum(axis=(1, 3))
+                c_val = cnt_c[..., 0] >= (44 * 40 * 0.40)
+                cell_valid[t] = c_val
+                m0_c = (f0.reshape(4, 44, 8, 40, 3) * w_sm).sum(axis=(1, 3)) / np.maximum(cnt_c, 1.0)
+                m1_c = (f1.reshape(4, 44, 8, 40, 3) * w_sm).sum(axis=(1, 3)) / np.maximum(cnt_c, 1.0)
+                cell_steps[t] = np.where(c_val, np.abs(m1_c - m0_c).max(axis=-1), 0.0)
+
+    bg_steps = g_steps.copy()
+    for t in range(n - 1):
+        p_idx = max(0, t - 1)
+        n_idx = min(n - 2, t + 1)
+        prev_c = np.where(cell_valid[p_idx], cell_steps[p_idx], np.where(cell_valid[n_idx], cell_steps[n_idx], 0.0))
+        next_c = np.where(cell_valid[n_idx], cell_steps[n_idx], np.where(cell_valid[p_idx], cell_steps[p_idx], 0.0))
+        thresh = 2.2 * (0.5 * (prev_c + next_c) + 0.0015)
+        spikes = np.where(cell_valid[t] & (cell_steps[t] > thresh), cell_steps[t], 0.0)
+        bg_steps[t] = max(float(g_steps[t]), 0.48 * float(spikes.max()))
+    return bg_steps
+
+
+def _audit_segment_continuity(images, head_n=0, task="", seg_idx=0):
+    """出片前轻量化全帧局部块突刺 + 同镜背景闪光双维自检并写入日志。"""
+    try:
+        import numpy as np
+    except Exception:
+        return
+
+    n = int(images.shape[0])
+    if n < 4:
+        return
+    thumbs = _build_thumbs(images, tw=320, th=176)
+    bg_steps = _audit_bg_steps_from_thumbs(thumbs)
+    bg_max = float(bg_steps.max()) if bg_steps.size else 0.0
+
+    d_pix = np.abs(thumbs[1:] - thumbs[:-1]).reshape(n - 1, 11, 16, 20, 16, 3).mean(axis=(2, 4, 5))
+    all_spike = 1.0
+    seam_spike = 1.0
+    seam_end = min(n - 1, int(head_n) + 8) if head_n > 0 else 0
+    for t in range(n - 1):
+        p_max = float(d_pix[t].max())
+        by, bx = np.unravel_index(np.argmax(d_pix[t]), d_pix[t].shape)
+        nb = 0.5 * (float(d_pix[max(0, t - 1), by, bx]) + float(d_pix[min(n - 2, t + 1), by, bx])) + 1e-3
+        sp = p_max / nb
+        all_spike = max(all_spike, sp)
+        if head_n > 0 and t < seam_end:
+            seam_spike = max(seam_spike, sp)
+
+    lvl = _lg.WARNING if (bg_max > 0.007 or (head_n > 0 and seam_spike > 2.5)) else _lg.INFO
+    seam_txt = f"，接缝窗突刺 {seam_spike:.2f}x" if head_n > 0 else ""
+    h3t_log(
+        task,
+        f"  【质量自检】第 {seg_idx} 段（{n} 帧）：同镜背景最大光变 {bg_max:.4f}{seam_txt}，全段最大局部突刺 {all_spike:.2f}x。",
+        lvl,
+    )
 
 
 def _apply_head(held, images, audio, ov_imgs, ov_wf, fps, task=""):
@@ -1027,6 +1422,10 @@ class H3VideoMerge:
                         )
                     except Exception:
                         pass
+        # 段内全画幅静态背景自动稳光（消除 17 帧/4 帧分块解码曝光阶跃）+ 出片前局部/背景双维自检
+        _audit_head_n = int(_prev_tail["n"]) if (_seam_blend and idx >= 2 and _sd and _tail_used) else 0
+        images = _deflicker_segment_lighting(images, fps=fps, task=task, inplace=True)
+        _audit_segment_continuity(images, head_n=_audit_head_n, task=task, seg_idx=idx)
         # 音频长度对齐到画面时长：多了截短、少了补静音，避免每段累计约 8ms 的音画漂移
         if audio is not None and isinstance(audio, dict) and "waveform" in audio:
             wf = audio["waveform"]
