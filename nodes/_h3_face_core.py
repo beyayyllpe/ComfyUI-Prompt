@@ -332,6 +332,11 @@ def create_ort_session(model_path: str):
 
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
+    if hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls(cuda=True, cudnn=True)
+        except Exception:
+            pass
     avail = ort.get_available_providers()
     providers: List[Any] = []
     if "CUDAExecutionProvider" in avail:

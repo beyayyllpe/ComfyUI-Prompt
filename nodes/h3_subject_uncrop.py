@@ -770,6 +770,15 @@ def _load_auto_face_upscaler(device: torch.device) -> Tuple[Optional[Any], str]:
         if not isinstance(desc, ImageModelDescriptor):
             return None, ""
         desc.model.to(device)
+        if device.type == "cuda":
+            try:
+                desc.model.half()
+                with torch.no_grad():
+                    _smoke = torch.zeros((1, 3, 64, 64), device=device, dtype=torch.float16)
+                    _ = desc(_smoke)
+                    del _smoke
+            except Exception:
+                desc.model.to(device=device, dtype=torch.float32)
         return desc, chosen
     except Exception as exc:
         _LOG.warning("[H3 主体还原·真肤质] 加载超分模型 %s 失败（%s），已平滑回退。", chosen, exc)
@@ -791,7 +800,11 @@ def _run_face_upscaler_aligned_seq(
         return []
     model_scale = max(1, int(getattr(upscaler, "scale", 4)))
     in_edge = max(128, min(256, work_sz // model_scale)) if model_scale >= 2 else 256
-    batch_sz = 6 if device.type == "cuda" else 2
+    batch_sz = (12 if work_sz <= 512 else 6) if device.type == "cuda" else 2
+    try:
+        model_dtype = next(upscaler.model.parameters()).dtype
+    except Exception:
+        model_dtype = torch.float32
     raw_outs: List[np.ndarray] = []
 
     with torch.no_grad():
@@ -801,8 +814,16 @@ def _run_face_upscaler_aligned_seq(
             for cu8 in chunk:
                 c_ds = cv2.resize(cu8, (in_edge, in_edge), interpolation=cv2.INTER_AREA) if cu8.shape[:2] != (in_edge, in_edge) else cu8
                 imgs_in.append(c_ds.astype(np.float32) / 255.0)
-            t_in = torch.from_numpy(np.stack(imgs_in, axis=0)).movedim(-1, 1).to(device=device, dtype=torch.float32)
-            t_out = upscaler(t_in).clamp(0.0, 1.0)
+            t_in = torch.from_numpy(np.stack(imgs_in, axis=0)).movedim(-1, 1).to(device=device, dtype=model_dtype)
+            try:
+                t_out = upscaler(t_in).float().clamp(0.0, 1.0)
+            except (RuntimeError, TypeError):
+                if model_dtype != torch.float32 and hasattr(upscaler, "model"):
+                    upscaler.model.to(device=device, dtype=torch.float32)
+                    model_dtype = torch.float32
+                    t_out = upscaler(t_in.float()).float().clamp(0.0, 1.0)
+                else:
+                    raise
             if int(t_out.shape[-2]) != work_sz or int(t_out.shape[-1]) != work_sz:
                 t_out = F.interpolate(t_out, size=(work_sz, work_sz), mode="area" if int(t_out.shape[-2]) > work_sz else "bicubic")
             out_np = (t_out.movedim(1, -1).detach().cpu().numpy() * 255.0 + 0.5).clip(0.0, 255.0).astype(np.uint8)
@@ -1470,7 +1491,7 @@ def seamless_face_pasteback(
         cell_a = int(sr["cell_size"])
         fm = sr["frames"]
         max_box_px = max((float(fm[t]["face_px"]) * expand_factor for t in fm if 0 <= t < n), default=float(cell_a))
-        w_sz = 1024 if (cell_a >= 768 or max_box_px > 560.0) else 512
+        w_sz = 1024 if max_box_px > 520.0 else 512
         slot_work_sizes.append(w_sz)
 
     if enable_skin_refine:
@@ -1902,12 +1923,27 @@ def seamless_face_pasteback(
             if eff_grain > 1e-3:
                 rep_lit = _apply_ring_grain_match(rep_lit, orig_roi, alpha, eff_grain, seed=1337 + t * 97 + s_idx)
 
-            # 按人脸尺寸动态扩展 3~6 层拉普拉斯多频融合，特写大脸过渡丝滑无痕，遮罩外一像素不动
+            # 按人脸尺寸动态扩展 3~6 层拉普拉斯多频融合，特写大脸过渡丝滑无痕；快速转头差异较大时自动收窄金字塔层数防透影
             if multiband_blend:
                 pyr_lvls = max(3, min(6, int(round(math.log2(max(face_px, 48.0) / 24.0)))))
+                k_mot = max(3, min(21, (int(round(max(face_px, 48.0) * 0.08)) // 2) * 2 + 1))
+                low_rep = F.avg_pool2d(rep_lit.movedim(-1, 0).unsqueeze(0), kernel_size=k_mot, stride=1, padding=k_mot // 2)
+                low_orig = F.avg_pool2d(orig_roi.movedim(-1, 0).unsqueeze(0), kernel_size=k_mot, stride=1, padding=k_mot // 2)
+                ring_m = (alpha > 0.05) & (alpha < 0.95)
+                if bool(ring_m.any()):
+                    struct_diff = float((low_rep - low_orig).abs().squeeze(0).mean(dim=0)[ring_m].mean().item())
+                else:
+                    struct_diff = 0.0
+                if struct_diff > 0.045:
+                    pyr_lvls = min(pyr_lvls, 2 if struct_diff > 0.085 else 3)
                 clean_w = ((alpha - 0.5) * 2.0).clamp(0.0, 1.0)[..., None]
                 bg_clean = clean_w * rep_lit + (1.0 - clean_w) * orig_roi
                 recon = _laplacian_blend(rep_lit, bg_clean, alpha, levels=pyr_lvls)
+                if struct_diff > 0.060:
+                    hard_alpha = alpha[..., None]
+                    direct_mix = (rep_lit * hard_alpha + orig_roi * (1.0 - hard_alpha)).clamp(0.0, 1.0)
+                    fade = min(0.65, (struct_diff - 0.060) / 0.080)
+                    recon = recon * (1.0 - fade) + direct_mix * fade
                 t_zero = (alpha / 0.04).clamp(0.0, 1.0)[..., None]
                 recon_safe = (orig_roi + (recon.clamp(0.0, 1.0) - orig_roi) * t_zero).clamp(0.0, 1.0)
                 blended = torch.where(alpha[..., None] > 1e-4, recon_safe, orig_roi)

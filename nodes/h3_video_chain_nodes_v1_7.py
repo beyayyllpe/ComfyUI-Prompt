@@ -1259,7 +1259,16 @@ class H3SeparateAVLatent:
                     "LATENT",
                     {"tooltip": "连接 H3 原生联合音视频 Latent；支持本文件前缀复制节点输出。"},
                 )
-            }
+            },
+            "optional": {
+                "二采重绘前缀": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "默认开启：分离视频时清掉一采前缀的 0 锁死 noise_mask，让二采放大精修把第 2 段起前 22 帧一并重绘到高细节，彻底消除一采未收敛草稿导致的糊指/多指残留；若需强锁前缀可关闭。",
+                    },
+                )
+            },
         }
 
     RETURN_TYPES = ("LATENT", "LATENT")
@@ -1268,11 +1277,11 @@ class H3SeparateAVLatent:
     CATEGORY = CATEGORY
     DESCRIPTION = (
         "按 MiniMax H3 原生 NestedTensor 结构分离视频和音频；"
-        "单独的视频 noise_mask 只传给视频，不伪造音频掩码。"
+        "默认在分离视频时清掉一采前缀锁定 noise_mask 以放行二采重绘，不伪造音频掩码。"
     )
 
     @h3t_logged("H3 音视频latent分离")
-    def split(self, av_latent):
+    def split(self, av_latent, 二采重绘前缀=True):
         video, audio = _split_h3_latent(av_latent, "H3 联合潜空间")
 
         video_latent = dict(av_latent)
@@ -1320,7 +1329,7 @@ class H3SeparateAVLatent:
 
         video_latent.pop("noise_mask", None)
         audio_latent.pop("noise_mask", None)
-        if video_mask is not None:
+        if video_mask is not None and not bool(二采重绘前缀):
             video_latent["noise_mask"] = video_mask
         if audio_mask is not None:
             audio_latent["noise_mask"] = audio_mask
